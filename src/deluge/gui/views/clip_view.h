@@ -23,6 +23,8 @@
 class Action;
 class ModControllableAudio;
 
+namespace deluge::gui {
+
 class ClipView : public ClipNavigationTimelineView {
 public:
 	ClipView() = default;
@@ -30,6 +32,8 @@ public:
 	bool getGreyoutColsAndRows(uint32_t* cols, uint32_t* rows) override;
 	uint32_t getMaxZoom() override;
 	uint32_t getMaxLength() override;
+	/// The current instrument clip's time signature, in the clip's own navigation.
+	[[nodiscard]] const TimeSignature* getLayoutTimeSignature() const override;
 	ActionResult horizontalEncoderAction(int32_t offset) override;
 	int32_t getLengthChopAmount(int32_t square);
 	int32_t getLengthExtendAmount(int32_t square);
@@ -52,3 +56,7 @@ protected:
 	bool renderedShortcutOverview{false};
 	bool exitedShortcutOverview{false};
 };
+
+} // namespace deluge::gui
+
+using deluge::gui::ClipView;

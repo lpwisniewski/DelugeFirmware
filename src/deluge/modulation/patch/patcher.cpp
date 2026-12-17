@@ -18,20 +18,36 @@
 #include "modulation/patch/patcher.h"
 #include "definitions_cxx.hpp"
 #include "modulation/params/param_manager.h"
+#include "modulation/params/param_set.h"
 #include "modulation/patch/patch_cable.h"
 #include "modulation/patch/patch_cable_set.h"
+#include "modulation/patch/unipolar_cable.h"
 #include "processing/sound/sound.h"
 #include <etl/vector.h>
 #include <utility>
 
 namespace params = deluge::modulation::params;
+namespace unipolar = deluge::modulation::unipolar;
 
 // If NULL Destination, that means no cables - just the preset value
-void Patcher::recalculateFinalValueForParamWithNoCables(int32_t p, Sound& sound,
-                                                        ParamManagerForTimeline& param_manager) {
+template <bool kLocks>
+[[gnu::always_inline]] inline int32_t Patcher::presetValue(uint32_t param, Sound& sound,
+                                                           const ParamRenderValues& values) const {
+	if constexpr (kLocks) {
+		if (std::optional<int32_t> locked = locks_->get(param)) {
+			return *locked;
+		}
+	}
+	return sound.getSmoothedPatchedParamValue(static_cast<int32_t>(param), values);
+}
 
-	int32_t cable_combination = (p < config.firstHybridParam) ? combineCablesLinear(nullptr, p, sound, param_manager)
-	                                                          : combineCablesExp(nullptr, p, sound, param_manager);
+template <bool kLocks>
+void Patcher::recalculateFinalValueForParamWithNoCablesImpl(int32_t p, Sound& sound,
+                                                            ParamManagerForTimeline& param_manager) {
+	const ParamRenderValues values = param_manager.patchedRenderValues();
+	int32_t cable_combination = (p < config.firstHybridParam)
+	                                ? combineCablesLinear<kLocks>(nullptr, p, sound, param_manager, values)
+	                                : combineCablesExp<kLocks>(nullptr, p, sound, param_manager, values);
 
 	int32_t final_value = 0;
 	int32_t param_neutral_value = paramNeutralValues[p];
@@ -60,7 +76,9 @@ int32_t rangeFinalValues[kMaxNumPatchCables]; // TODO: storing these in permanen
                                               // of time... actually so minor though, maybe not worth it.
 
 // You may as well check sourcesChanged before calling this.
-void Patcher::performPatching(uint32_t sourcesChanged, Sound& sound, ParamManagerForTimeline& param_manager) {
+
+template <bool kLocks>
+void Patcher::performPatchingImpl(uint32_t sourcesChanged, Sound& sound, ParamManagerForTimeline& param_manager) {
 
 	PatchCableSet& patch_cable_set = *param_manager.getPatchCableSet();
 	int32_t globality = config.globality;
@@ -84,6 +102,8 @@ void Patcher::performPatching(uint32_t sourcesChanged, Sound& sound, ParamManage
 		rangeFinalValues[i] = getFinalParameterValueLinear(536870912, cables_combination);
 	}
 
+	const ParamRenderValues values = param_manager.patchedRenderValues();
+
 	// param_id, cable_combo
 	etl::vector<std::pair<int32_t, int32_t>, params::kNumParams> cable_combos;
 
@@ -94,7 +114,7 @@ void Patcher::performPatching(uint32_t sourcesChanged, Sound& sound, ParamManage
 		}
 
 		int32_t param = destination->destinationParamDescriptor.getJustTheParam();
-		cable_combos.push_back({param, combineCablesLinear(destination, param, sound, param_manager)});
+		cable_combos.push_back({param, combineCablesLinear<kLocks>(destination, param, sound, param_manager, values)});
 	}
 
 	for (; destination->sources != 0u; destination++) {
@@ -103,11 +123,11 @@ void Patcher::performPatching(uint32_t sourcesChanged, Sound& sound, ParamManage
 		}
 
 		int32_t param = destination->destinationParamDescriptor.getJustTheParam();
-		cable_combos.push_back({param, combineCablesExp(destination, param, sound, param_manager)});
+		cable_combos.push_back({param, combineCablesExp<kLocks>(destination, param, sound, param_manager, values)});
 	}
 
-	// sort by param_id
-	std::ranges::sort(cable_combos, std::less(), &std::pair<int32_t, int32_t>::first);
+	// Already in param_id order: PatchCableSet::setupPatching() sorts the Destinations by descriptor, and a plain
+	// param's descriptor is 0xFFFFFF00 | param, so the loops below can walk it in one pass
 
 	auto* iterator = cable_combos.begin();
 
@@ -197,7 +217,7 @@ int32_t Patcher::cableToExpParam(int32_t running_total, const PatchCable& patch_
 			source_value = patch_cable.toPolarity(source_value);
 		}
 
-		int32_t cable_strength = patch_cable.param.getCurrentValue();
+		int32_t cable_strength = patch_cable_set.getStrengthForRender(cable);
 		running_total = cableToLinearParamWithoutRangeAdjustment(running_total, source_value, cable_strength);
 	}
 
@@ -209,25 +229,43 @@ int32_t Patcher::cableToExpParam(int32_t running_total, const PatchCable& patch_
 // Linear param - combine all cables by multiplying their values (values centred around 1). Inputs effectively range
 // from "0" to "2". Output (product) clips off at "4". Call this if (p < getFirstHybridParam()) - "Pan" sits at the end
 // of the linear params and is the exception to the rule - it doesn't want this multiplying treatment
+template <bool kLocks>
 [[gnu::always_inline]] inline int32_t Patcher::combineCablesLinear(const Destination* destination, uint32_t p,
-                                                                   Sound& sound, ParamManager& param_manager) {
+                                                                   Sound& sound, ParamManager& param_manager,
+                                                                   const ParamRenderValues& values) {
 	int32_t running_total = 536870912; // 536870912 means "1". runningTotalCombination will not be allowed
 	                                   // to get bigger than 2147483647, which means "4".
 
 	PatchCableSet& patch_cable_set = *param_manager.getPatchCableSet();
 
-	// Do the "preset value" (which we treat like a "cable" here)
-	running_total = cableToLinearParamWithoutRangeAdjustment(
-	    running_total, sound.getSmoothedPatchedParamValue(p, param_manager), paramRanges[p]);
-
+	// The "preset value", plus unipolar cables, which add to it a fraction of the knob's whole range
+	int32_t knob = multiply_32x32_rshift32(presetValue<kLocks>(p, sound, values), paramRanges[p]);
+	int32_t unipolar_sum = 0;
 	if (destination != nullptr) {
-		// For each patch cable affecting this parameter
 		for (int32_t cable = destination->firstCable; cable < destination->endCable; cable++) {
 			PatchCable& patch_cable = patch_cable_set.patchCables[cable];
+			if (!patch_cable.isAdditiveUnipolar()) {
+				continue;
+			}
+			int32_t source_value = patch_cable.toPolarity(source_values_[std::to_underlying(patch_cable.from)]);
+			unipolar_sum =
+			    add_saturate(unipolar_sum, unipolar::offset(source_value, patch_cable_set.getStrengthForRender(cable),
+			                                                *patch_cable.rangeAdjustmentPointer, paramRanges[p]));
+		}
+	}
+	running_total = unipolar::linearBase(knob, unipolar_sum);
+
+	if (destination != nullptr) {
+		// Then each bipolar cable multiplies in
+		for (int32_t cable = destination->firstCable; cable < destination->endCable; cable++) {
+			PatchCable& patch_cable = patch_cable_set.patchCables[cable];
+			if (patch_cable.isAdditiveUnipolar()) {
+				continue;
+			}
 			PatchSource source = patch_cable.from;
 			int32_t source_value = source_values_[std::to_underlying(source)];
 			source_value = patch_cable.toPolarity(source_value);
-			int32_t cable_strength = patch_cable.param.getCurrentValue();
+			int32_t cable_strength = patch_cable_set.getStrengthForRender(cable);
 			running_total = cableToLinearParam(running_total, patch_cable, source_value, cable_strength);
 		}
 	}
@@ -239,42 +277,54 @@ int32_t Patcher::cableToExpParam(int32_t running_total, const PatchCable& patch_
 
 // Exp param - combine all cables by adding their values (centred around 0)
 // Call this if (p >= getFirstHybridParam())
+template <bool kLocks>
 [[gnu::always_inline]] inline int32_t Patcher::combineCablesExp(const Destination* destination, uint32_t param,
-                                                                Sound& sound, ParamManager& param_manager) {
+                                                                Sound& sound, ParamManager& param_manager,
+                                                                const ParamRenderValues& values) {
 
 	int32_t running_total = 0;
 
 	PatchCableSet& patch_cable_set = *param_manager.getPatchCableSet();
 
 	if (destination != nullptr) {
-		// For each patch cable affecting this parameter
+		// Unipolar cables add a fraction of the knob's whole range; bipolar ones add at a fixed scale
+		int32_t unipolar_sum = 0;
 		for (int32_t c = destination->firstCable; c < destination->endCable; c++) {
 			PatchCable& patch_cable = patch_cable_set.patchCables[c];
 			int32_t source_value = source_values_[std::to_underlying(patch_cable.from)];
 			source_value = patch_cable.toPolarity(source_value);
 			int32_t cable_strength = patch_cable_set.getModifiedPatchCableAmount(c, param);
-			running_total = cableToExpParam(running_total, patch_cable, source_value, cable_strength);
+			if (patch_cable.isAdditiveUnipolar()) {
+				unipolar_sum = add_saturate(unipolar_sum,
+				                            unipolar::offset(source_value, cable_strength,
+				                                             *patch_cable.rangeAdjustmentPointer, paramRanges[param]));
+			}
+			else {
+				running_total = cableToExpParam(running_total, patch_cable, source_value, cable_strength);
+			}
 		}
 
 		// Hack for wave index params - make the patching (but not the preset value) stretch twice as far, to allow the
 		// opposite end to be reached even if the user's preset value is all the way to one end. These params are
 		// "hybrid" ones, and probably in a perfect world I would have made the other ones behave the same way. But I
-		// can't break users' songs.
+		// can't break users' songs. Unipolar cables already reach the whole range, so they skip it.
 		if (param == params::LOCAL_OSC_A_WAVE_INDEX || param == params::LOCAL_OSC_B_WAVE_INDEX) {
 			running_total = lshiftAndSaturate<1>(running_total);
 		}
+		running_total = add_saturate(running_total, unipolar_sum);
 	}
 
 	// Do the "preset value" (which we treat like a "cable" here)
-	running_total = cableToExpParamWithoutRangeAdjustment(
-	    running_total, sound.getSmoothedPatchedParamValue(param, param_manager), paramRanges[param]);
+	running_total = cableToExpParamWithoutRangeAdjustment(running_total, presetValue<kLocks>(param, sound, values),
+	                                                      paramRanges[param]);
 
 	return running_total;
 }
 
 // NOTE: parameter preset values can't be bigger than 536870912, otherwise overflowing will occur
 
-void Patcher::performInitialPatching(Sound& sound, ParamManager& param_manager) {
+template <bool kLocks>
+void Patcher::performInitialPatchingImpl(Sound& sound, ParamManager& param_manager) {
 	// In this function, we are sneaky and write the "cable combination" working value in to paramFinalValues, before
 	// going back over that array with the final step. This saves memory. Didn't seem to have a real effect on speed.
 
@@ -282,15 +332,18 @@ void Patcher::performInitialPatching(Sound& sound, ParamManager& param_manager) 
 	// combineCablesLinear into iterations, which sometimes could be done on all params at once. Or, could just
 	// pre-compute and copy "final values" for where there's no patching
 
+	const ParamRenderValues values = param_manager.patchedRenderValues();
+
 	// First for the params whose cables get multiplied, we go do them all as if they have no patching, and then for
 	// the few which do, we overwrite those values
 	for (int32_t p = config.firstParam; p < config.firstHybridParam; p++) {
-		param_final_values_[p - config.firstParam] = combineCablesLinear(nullptr, p, sound, param_manager);
+		param_final_values_[p - config.firstParam] =
+		    combineCablesLinear<kLocks>(nullptr, p, sound, param_manager, values);
 	}
 
 	// And now we do the same for params whose cables get added
 	for (int32_t p = config.firstHybridParam; p < config.endParams; p++) {
-		param_final_values_[p - config.firstParam] = combineCablesExp(nullptr, p, sound, param_manager);
+		param_final_values_[p - config.firstParam] = combineCablesExp<kLocks>(nullptr, p, sound, param_manager, values);
 	}
 
 	Destination* destination = param_manager.getPatchCableSet()->destinations[config.globality];
@@ -306,11 +359,13 @@ void Patcher::performInitialPatching(Sound& sound, ParamManager& param_manager) 
 		// Now, regular Destinations going directly to a param
 		for (; destination->destinationParamDescriptor.data < (config.firstHybridParam | 0xFFFFFF00); destination++) {
 			int32_t p = destination->destinationParamDescriptor.getJustTheParam();
-			param_final_values_[p - config.firstParam] = combineCablesLinear(destination, p, sound, param_manager);
+			param_final_values_[p - config.firstParam] =
+			    combineCablesLinear<kLocks>(destination, p, sound, param_manager, values);
 		}
 		for (; destination->sources; destination++) {
 			int32_t p = destination->destinationParamDescriptor.getJustTheParam();
-			param_final_values_[p - config.firstParam] = combineCablesExp(destination, p, sound, param_manager);
+			param_final_values_[p - config.firstParam] =
+			    combineCablesExp<kLocks>(destination, p, sound, param_manager, values);
 		}
 	}
 
@@ -339,3 +394,11 @@ void Patcher::performInitialPatching(Sound& sound, ParamManager& param_manager) 
 		    paramNeutralValues[param], param_final_values_[param - config.firstParam], param);
 	}
 }
+
+// The entry points in patcher.h call these from other files
+template void Patcher::performInitialPatchingImpl<false>(Sound&, ParamManager&);
+template void Patcher::performInitialPatchingImpl<true>(Sound&, ParamManager&);
+template void Patcher::performPatchingImpl<false>(uint32_t, Sound&, ParamManagerForTimeline&);
+template void Patcher::performPatchingImpl<true>(uint32_t, Sound&, ParamManagerForTimeline&);
+template void Patcher::recalculateFinalValueForParamWithNoCablesImpl<false>(int32_t, Sound&, ParamManagerForTimeline&);
+template void Patcher::recalculateFinalValueForParamWithNoCablesImpl<true>(int32_t, Sound&, ParamManagerForTimeline&);

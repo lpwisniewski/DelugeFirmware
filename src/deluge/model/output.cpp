@@ -17,6 +17,8 @@
 
 #include "model/output.h"
 #include "definitions_cxx.hpp"
+#include "drivers/usb/usb_audio.h"
+#include "gui/views/arranger_view.h"
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/clip.h"
@@ -74,6 +76,13 @@ bool Output::setActiveClip(ModelStackWithTimelineCounter* modelStack, PgmChangeS
 		return true;
 	}
 	Clip* newClip = (Clip*)modelStack->getTimelineCounter();
+	// Clips are bound when loaded or when they change owner. A launch, which can run in the audio
+	// routine, only binds a clip which isn't bound yet to baselines which already exist, so it neither
+	// rescans nor allocates, even after an allocation failed.
+	if (auto* mod_controllable = toModControllable();
+	    mod_controllable != nullptr && !mod_controllable->isBoundToPresetValues(&newClip->paramManager)) {
+		mod_controllable->bindPresetValues(&newClip->paramManager);
+	}
 
 	bool clipChanged = (activeClip != newClip);
 	activeClip = newClip;
@@ -269,6 +278,11 @@ bool Output::writeDataToFile(Serializer& writer, Clip* clipForSavingOutputOnly, 
 		}
 		writer.writeAttribute("isArmedForRecording", armedForRecording);
 		writer.writeAttribute("activeModFunction", modKnobMode);
+		// Only when set, so a song that doesn't use it saves exactly as before
+		if (usbBus_ != 0) {
+			writer.writeAttribute("usbBus", usbBus_);
+		}
+		writer.writeAttribute("trackLink", static_cast<int32_t>(trackLink));
 
 		if (clipInstances.getNumElements()) {
 			writer.insertCommaIfNeeded();
@@ -328,6 +342,11 @@ Error Output::readFromFile(Deserializer& reader, Song* song, Clip* clip, int32_t
 
 // If this returns false, the caller has to call reader.exitTag();
 bool Output::readTagFromFile(Deserializer& reader, char const* tagName) {
+	if (strcmp(tagName, "trackLink") == 0) {
+		trackLink = (reader.readTagOrAttributeValueInt() != 0);
+		reader.exitTag(tagName);
+		return true;
+	}
 
 	if (!strcmp(tagName, "isMutedInArrangement")) {
 		mutedInArrangementMode = reader.readTagOrAttributeValueInt();
@@ -343,6 +362,11 @@ bool Output::readTagFromFile(Deserializer& reader, char const* tagName) {
 
 	else if (!strcmp(tagName, "activeModFunction")) {
 		modKnobMode = reader.readTagOrAttributeValueInt();
+	}
+
+	else if (!strcmp(tagName, "usbBus")) {
+		int32_t bus = reader.readTagOrAttributeValueInt();
+		usbBus_ = (bus >= 0 && bus < deluge::usb_audio::kNumRoutings) ? bus : 0;
 	}
 
 	else if (!strcmp(tagName, "colour")) {
@@ -363,7 +387,7 @@ bool Output::readTagFromFile(Deserializer& reader, char const* tagName) {
 
 		{
 			char const* firstChars = reader.readNextCharsOfTagOrAttributeValue(2);
-			if (!firstChars || *(uint16_t*)firstChars != charsToIntegerConstant('0', 'x')) {
+			if (firstChars == nullptr || !startsHex(firstChars)) {
 				goto getOut;
 			}
 		}
@@ -451,6 +475,7 @@ Error Output::possiblyBeginArrangementRecording(Song* song, int32_t newPos) {
 	if (i == -1) {
 		return Error::INSUFFICIENT_RAM;
 	}
+	arrangerView.clipInstanceInsertedElsewhere(this, i); // It may be holding a pad on one of our ClipInstances
 
 	ClipInstance* clipInstance = clipInstances.getElement(i);
 
@@ -458,7 +483,7 @@ Error Output::possiblyBeginArrangementRecording(Song* song, int32_t newPos) {
 	newClip->section = 255;
 	newClip->loopLength = kMaxSequenceLength;
 
-	song->arrangementOnlyClips.insertClipAtIndex(newClip, 0); // Will succeed - we checked above
+	Output::SongWrite::addArrangementOnlyClip(song, newClip); // Will succeed - we checked above
 
 	// Set the ClipInstance's length to just 1, which kinda is how long it logically "is" at this point in time before
 	// recording has started. This leaves space directly after it, which the user might choose to suddenly to create

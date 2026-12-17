@@ -158,7 +158,7 @@ Error AudioClip::beginLinearRecording(ModelStackWithTimelineCounter* modelStack,
 		inputChannel = ((AudioOutput*)output)->inputChannel;
 		outputRecordingFrom = ((AudioOutput*)output)->getOutputRecordingFrom();
 		numChannels = (inputChannel >= AUDIO_INPUT_CHANNEL_FIRST_INTERNAL_OPTION
-		               || inputChannel == AudioInputChannel::STEREO || inputChannel == AudioInputChannel::USB)
+		               || inputChannel == AudioInputChannel::STEREO || AudioEngine::isUSBInput(inputChannel))
 		                  ? 2
 		                  : 1;
 		// if reading from the codec input we need this. USB audio arrives at whatever level the host meant it to be
@@ -535,6 +535,14 @@ void AudioClip::setupPlaybackBounds() {
 		int32_t length = getCurrentlyRecordingLinearly() ? originalLength : loopLength;
 		guide.sequenceSyncLengthTicks = length;
 		guide.setupPlaybackBounds(sampleControls.isCurrentlyReversed());
+	}
+}
+
+void AudioClip::setSampleMarker(uint64_t& marker, uint64_t position) {
+	marker = position;
+	bool reversed = sampleControls.isCurrentlyReversed();
+	if (sampleHolder.audioFile && &marker == (reversed ? &sampleHolder.endPos : &sampleHolder.startPos)) {
+		sampleHolder.claimClusterReasons(reversed, CLUSTER_LOAD_IMMEDIATELY_OR_ENQUEUE);
 	}
 }
 
@@ -967,9 +975,9 @@ void AudioClip::posReachedEnd(ModelStackWithTimelineCounter* modelStack) {
 		newClip->beingRecordedFromClip = beingRecordedFromClip;
 		beingRecordedFromClip = nullptr;
 
-		newClip->section = 255;
+		newClip->detachFromSection(*modelStack->song);
 
-		modelStack->song->arrangementOnlyClips.insertClipAtIndex(newClip, 0); // Can't fail - checked above
+		Output::SongWrite::addArrangementOnlyClip(modelStack->song, newClip); // Can't fail - checked above
 
 		clipInstanceI++;
 
@@ -1300,6 +1308,7 @@ Error AudioClip::claimOutput(ModelStackWithTimelineCounter* modelStack) {
 		return Error::FILE_CORRUPTED;
 	}
 
+	output->toModControllable()->bindPresetValues(&paramManager);
 	return Error::NONE;
 }
 

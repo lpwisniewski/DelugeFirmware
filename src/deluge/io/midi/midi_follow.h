@@ -78,6 +78,8 @@ public:
 
 	// public so it can be called from View::sendMidiFollowFeedback
 	bool isFeedbackEnabled();
+	// Whether a CC received is the controller's echo of the value feedback just sent it.
+	bool isFeedbackEcho(int32_t ccNumber);
 	void sendCCWithoutModelStackForMidiFollowFeedback(bool isAutomation = false);
 	/// Resolve the configured MIDI Follow feedback targets and send a learned CC value to each one.
 	void sendCCForMidiFollowFeedback(int32_t ccNumber, int32_t knobPos);
@@ -123,8 +125,9 @@ private:
 	Clip* getSelectedOrActiveClip();
 	Clip* getSelectedClip();
 	Clip* getActiveClip(ModelStack* modelStack);
-	[[nodiscard]] const size_t getTrackCount() const;
-	Output* getTrackFromIndex(uint32_t trackIndex, uint32_t maxTrack);
+	using Tracks = std::array<Output*, kNumMIDIFollowChannelTrackTypes>;
+	size_t getTracks(Tracks& tracks) const;
+	bool anyTrackChannelMatches(MIDICable& cable, int32_t channel);
 
 	// get model stack with auto param for midi follow cc-param control
 	ModelStackWithAutoParam* getModelStackWithParamForSong(ModelStackWithThreeMainThings* modelStackWithThreeMainThings,

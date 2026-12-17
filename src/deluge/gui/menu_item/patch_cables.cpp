@@ -2,6 +2,7 @@
 #include "gui/ui/sound_editor.h"
 #include "gui/ui_timer_manager.h"
 #include "hid/display/display.h"
+#include "model/model_stack.h"
 #include "modulation/params/param_manager.h"
 #include "modulation/patch/patch_cable_set.h"
 #include "patch_cable_strength/range.h"
@@ -10,6 +11,8 @@
 #include "source_selection/range.h"
 #include "source_selection/regular.h"
 #include "util/functions.h"
+#include <algorithm>
+#include <array>
 
 namespace deluge::gui::menu_item {
 
@@ -48,6 +51,9 @@ void PatchCables::readValueAgain() {
 
 void PatchCables::renderOptions() {
 	options.clear();
+	std::array<char, MODEL_STACK_MAX_SIZE> model_stack_memory_storage{};
+	char* model_stack_memory = model_stack_memory_storage.data();
+	auto* model_stack = soundEditor.getCurrentModelStack(model_stack_memory);
 	PatchCableSet* set = soundEditor.currentParamManager->getPatchCableSet();
 
 	for (int i = 0; i < set->numPatchCables; i++) {
@@ -61,7 +67,7 @@ void PatchCables::renderOptions() {
 		int dest = desc.getJustTheParam();
 
 		const int item_max_len = 30;
-		PLACE_SDRAM_BSS static char bufs[kMaxNumPatchCables][item_max_len];
+		static char bufs[kMaxNumPatchCables][item_max_len];
 		char* buf = bufs[i];
 
 		const char* src_name = sourceToStringShort(src); // exactly 4 chars
@@ -78,7 +84,7 @@ void PatchCables::renderOptions() {
 			off = 5;
 		}
 
-		int32_t param_value = cable->param.getCurrentValue();
+		int32_t param_value = set->getValueForControl(PatchCableSet::getParamId(desc, src), model_stack);
 		int32_t level = ((int64_t)param_value * kMaxMenuPatchCableValue + (1 << 29)) >> 30;
 
 		float floatLevel = (float)level / 100;
@@ -111,6 +117,9 @@ void PatchCables::drawValue() {
 
 void PatchCables::selectEncoderAction(int32_t offset) {
 	PatchCableSet* set = soundEditor.currentParamManager->getPatchCableSet();
+	if (set->numPatchCables == 0) {
+		return; // Nothing to select (std::clamp with hi = -1 below would give -1)
+	}
 
 	int32_t newValue = std::clamp<int32_t>(currentValue + offset, 0, set->numPatchCables - 1);
 
@@ -142,6 +151,9 @@ ActionResult PatchCables::timerCallback() {
 
 void PatchCables::blinkShortcuts() {
 	PatchCableSet* set = soundEditor.currentParamManager->getPatchCableSet();
+	if (currentValue < 0 || currentValue >= set->numPatchCables) {
+		return; // No cable selected (e.g. there are none)
+	}
 	PatchCable* cable = &set->patchCables[currentValue];
 	ParamDescriptor desc = cable->destinationParamDescriptor;
 	int dest = desc.getJustTheParam();
@@ -184,7 +196,7 @@ MenuItem* PatchCables::selectButtonPress() {
 	PatchCableSet* set = soundEditor.currentParamManager->getPatchCableSet();
 	int val = currentValue;
 
-	if (val >= set->numPatchCables) {
+	if (val < 0 || val >= set->numPatchCables) {
 		// There were no items. If the user wants to create some, they need
 		// to select a source anyway, so take them back there.
 		return MenuItem::selectButtonPress();

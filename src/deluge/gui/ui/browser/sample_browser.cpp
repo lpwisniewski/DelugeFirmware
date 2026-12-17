@@ -32,6 +32,7 @@
 #include "gui/l10n/l10n.h"
 #include "gui/menu_item/horizontal_menu.h"
 #include "gui/menu_item/multi_range.h"
+#include "gui/menu_item/sample/round_robin.h"
 #include "gui/ui/audio_recorder.h"
 #include "gui/ui/browser/sample_browser.h"
 #include "gui/ui/keyboard/keyboard_screen.h"
@@ -57,14 +58,17 @@
 #include "model/instrument/kit.h"
 #include "model/model_stack.h"
 #include "model/note/note_row.h"
+#include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
 #include "modulation/automation/auto_param.h"
 #include "modulation/params/param_manager.h"
 #include "modulation/params/param_set.h"
+#include "modulation/patch/unipolar_cable.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/sound/sound.h"
 #include "processing/sound/sound_drum.h"
+#include "processing/sound/synth_mode_traits.h"
 #include "processing/source.h"
 #include "storage/audio/audio_file_manager.h"
 #include "storage/cluster/cluster.h"
@@ -74,13 +78,19 @@
 #include "storage/storage_manager.h"
 #include "util/d_string.h"
 #include "util/functions.h"
+#include "util/sample_velocity_parse.h"
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace params = deluge::modulation::params;
 using namespace deluge;
 using namespace gui;
 
-PLACE_SDRAM_BSS SampleBrowser sampleBrowser{};
+namespace deluge::gui {
+
+SampleBrowser sampleBrowser{};
 
 char const* allowedFileExtensionsAudio[] = {"WAV", "AIFF", "AIF", NULL};
 
@@ -138,7 +148,15 @@ sdError:
 	}
 
 	String currentPath;
-	currentPath.set(&soundEditor.getCurrentAudioFileHolder()->filePath);
+	if (getCurrentClip()->type == ClipType::AUDIO) {
+		currentPath.set(&soundEditor.getCurrentAudioFileHolder()->filePath);
+	}
+	else {
+		AudioFileHolder* targetHolder = getCurrentInstrumentTargetHolder(false);
+		if (targetHolder != nullptr) {
+			currentPath.set(&targetHolder->filePath);
+		}
+	}
 
 	char const* searchFilename;
 
@@ -264,13 +282,41 @@ void SampleBrowser::currentFileChanged(int32_t movementDirection) {
 }
 
 void SampleBrowser::exitAndNeverDeleteDrum() {
+	clearMenuHeadingTo();
 	display->setNextTransitionDirection(-1);
 	close();
+}
+
+void SampleBrowser::exitToMenuHeadingTo() {
+	menu_item::HorizontalMenu* parentMenu = parentMenuHeadingTo;
+	MenuItem* menuItem = menuItemHeadingTo;
+	exitAndNeverDeleteDrum();
+	openMenuHeadingTo(parentMenu, menuItem);
+}
+
+void SampleBrowser::openMenuHeadingTo(menu_item::HorizontalMenu* parentMenu, MenuItem* menuItem) {
+	// A HorizontalMenuGroup can't be drawn as a vertical menu, so only go there if it'll render horizontally
+	if (menuItem != nullptr && parentMenu != nullptr
+	    && parentMenu->renderingStyle() == menu_item::Submenu::HORIZONTAL) {
+		if (isUIOpen(&soundEditor)) {
+			closeUI(&soundEditor);
+		}
+
+		parentMenu->focusChild(menuItem);
+		// The browser only opens from a sound's file selector, so this goes back to a drum's menu - or a synth's,
+		// for which this changes nothing. The sound editor was closed just above, so AFFECT ENTIRE would otherwise
+		// decide again, and might pick the kit's.
+		soundEditor.setup(getCurrentClip(), parentMenu, 0, SoundEditor::KitTarget::DRUM);
+		soundEditor.enterOrUpdateSoundEditor(true);
+	}
 }
 
 // Will "delete drum if possible".
 void SampleBrowser::exitAction() {
 	UI* redrawUI = nullptr;
+
+	// No file was chosen, so don't jump to the horizontal menu next time a file is chosen from some other route
+	clearMenuHeadingTo();
 
 	display->setNextTransitionDirection(-1);
 	if (!isUIOpen(&soundEditor)) {
@@ -376,6 +422,7 @@ void SampleBrowser::enterKeyPress() {
 
 		if (error != Error::NONE) {
 			display->displayError(error);
+			clearMenuHeadingTo();
 			close(); // Don't use goBackToSoundEditor() because that would do a left-scroll
 		}
 	}
@@ -408,6 +455,11 @@ void SampleBrowser::enterKeyPress() {
 }
 
 ActionResult SampleBrowser::backButtonAction() {
+	// Stopping the preview frees the preview sample's holder, which a preview cluster load may be using while we're in
+	// the card routine, so defer first
+	if (sdRoutineLock) {
+		return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+	}
 	AudioEngine::stopAnyPreviewing();
 
 	return Browser::backButtonAction();
@@ -423,11 +475,11 @@ ActionResult SampleBrowser::buttonAction(deluge::hid::Button b, bool on, bool in
 			if (currentFileItem) {
 				if (!currentFileItem->isFolder) { // This is an additional requirement only present in this class
 
-					AudioEngine::stopAnyPreviewing();
-
-					if (inCardRoutine) {
+					if (inCardRoutine) { // Before stopping the preview - see backButtonAction()
 						return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 					}
+
+					AudioEngine::stopAnyPreviewing();
 
 					// Ensure sample isn't used in current song
 					String filePath;
@@ -472,11 +524,11 @@ ActionResult SampleBrowser::buttonAction(deluge::hid::Button b, bool on, bool in
 		if (!on || currentUIMode != UI_MODE_NONE) {
 			return ActionResult::DEALT_WITH;
 		}
-		AudioEngine::stopAnyPreviewing();
-
-		if (inCardRoutine) {
+		if (inCardRoutine) { // Before stopping the preview - see backButtonAction()
 			return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 		}
+
+		AudioEngine::stopAnyPreviewing();
 
 		bool success = changeUISideways(&audioRecorder); // If this fails, we will become the current UI again
 		if (success) {
@@ -508,8 +560,17 @@ ActionResult SampleBrowser::buttonAction(deluge::hid::Button b, bool on, bool in
 	return ActionResult::DEALT_WITH;
 }
 
+bool SampleBrowser::mustLoadAsSample() {
+	if (targetRoundRobinSlot > 0) {
+		return true;
+	}
+	return getCurrentClip()->type != ClipType::AUDIO && soundEditor.currentSource != nullptr
+	       && deluge::gui::menu_item::sample::sourceUsesVariants(*soundEditor.currentSource);
+}
+
 bool SampleBrowser::canImportWholeKit() {
-	return (soundEditor.editingKit() && soundEditor.currentSourceIndex == 0
+	// Folder-to-kit and slicing rebuild drums, so never from a variant slot's browser.
+	return (soundEditor.editingKit() && soundEditor.currentSourceIndex == 0 && targetRoundRobinSlot == 0
 	        && (SoundDrum*)getCurrentInstrumentClip()->noteRows.getElement(0)->drum == soundEditor.currentSound
 	        && (!getCurrentKit()->firstDrum->next));
 }
@@ -627,20 +688,32 @@ void SampleBrowser::previewIfPossible(int32_t movementDirection) {
 			int32_t outputGainPos = kVolumeParamUnityPos;
 			if (currentSong != nullptr) {
 				int32_t songVolumeParam =
-				    currentSong->paramManager.getUnpatchedParamSet()->getValue(params::UNPATCHED_VOLUME);
+				    currentSong->paramManager.getUnpatchedValueForRender(params::UNPATCHED_VOLUME);
 				outputGainPos = multiplyGainPos(volumeParamToGainPos(songVolumeParam), songOutputStageGainPos());
 			}
 
-			PatchedParamSet* targetParams = soundEditor.currentParamManager->getPatchedParamSet();
-			previewVolume.volumePostFX = targetParams->getValue(params::GLOBAL_VOLUME_POST_FX);
-			previewVolume.localVolume = targetParams->getValue(params::LOCAL_VOLUME);
+			previewVolume.volumePostFX =
+			    soundEditor.currentParamManager->getPatchedValueForRender(params::GLOBAL_VOLUME_POST_FX);
+			previewVolume.localVolume = soundEditor.currentParamManager->getPatchedValueForRender(params::LOCAL_VOLUME);
 
 			// The preview drum always notes on at velocity 64, so matching both the depth and the polarity of this
 			// cable makes the preview's final per-voice volume match the target's. The polarity matters as much as
 			// the depth: at velocity 64 a bipolar cable contributes nothing, while a unipolar one contributes about
 			// half its depth.
 			PatchCable* velocityCable = targetVelocityToVolumeCable(soundEditor.currentParamManager);
-			if (velocityCable != nullptr) {
+			if (velocityCable != nullptr && velocityCable->polarity == Polarity::UNIPOLAR) {
+				// A unipolar cable adds to the level rather than scaling it, so it wouldn't survive the output gain
+				// being folded into LOCAL_VOLUME below. Fold its contribution at velocity 64 (half the source) into
+				// LOCAL_VOLUME first instead.
+				int32_t range = paramRanges[params::LOCAL_VOLUME];
+				int32_t offset = deluge::modulation::unipolar::offset(1 << 30, velocityCable->param.getCurrentValue(),
+				                                                      deluge::modulation::unipolar::kOne, range);
+				int64_t preset = previewVolume.localVolume + (static_cast<int64_t>(offset) << 32) / range;
+				previewVolume.localVolume = static_cast<int32_t>(std::clamp<int64_t>(
+				    preset, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
+				previewVolume.velocityCableDepth = 0;
+			}
+			else if (velocityCable != nullptr) {
 				previewVolume.velocityCableDepth = velocityCable->param.getCurrentValue();
 				previewVolume.velocityCablePolarity = velocityCable->polarity;
 			}
@@ -651,11 +724,12 @@ void SampleBrowser::previewIfPossible(int32_t movementDirection) {
 			if (getCurrentOutputType() == OutputType::KIT) {
 				ParamManagerForTimeline& kitParamManager = getCurrentInstrumentClip()->paramManager;
 				if (kitParamManager.containsAnyParamCollectionsIncludingExpression()) {
-					int32_t kitVolumeParam = kitParamManager.getUnpatchedParamSet()->getValue(params::UNPATCHED_VOLUME);
+					int32_t kit_volume_param = kitParamManager.getUnpatchedValueForRender(params::UNPATCHED_VOLUME);
 					// The kit's output stage halves its volume, adds a baseline and passes through the filter set's
 					// gain adjustment - about -6 dB at neutral kit volume.
-					outputGainPos = multiplyGainPos(
-					    outputGainPos, multiplyGainPos(volumeParamToGainPos(kitVolumeParam), kitOutputStageGainPos()));
+					outputGainPos =
+					    multiplyGainPos(outputGainPos, multiplyGainPos(volumeParamToGainPos(kit_volume_param),
+					                                                   kitOutputStageGainPos()));
 				}
 			}
 
@@ -778,10 +852,10 @@ ActionResult SampleBrowser::padAction(int32_t x, int32_t y, int32_t on) {
 	else if (x == kDisplayWidth) { // !currentlyShowingSamplePreview ||
 possiblyExit:
 		if (on && !currentUIMode) {
-			AudioEngine::stopAnyPreviewing();
-			if (sdRoutineLock) {
+			if (sdRoutineLock) { // Before stopping the preview - see backButtonAction()
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}
+			AudioEngine::stopAnyPreviewing();
 			exitAction();
 		}
 	}
@@ -824,18 +898,61 @@ possiblyExit:
 	return ActionResult::DEALT_WITH;
 }
 
+AudioFileHolder* SampleBrowser::getCurrentInstrumentTargetHolder(bool createIfNeeded) {
+	if (getCurrentClip()->type == ClipType::AUDIO) {
+		return soundEditor.getCurrentAudioFileHolder();
+	}
+
+	MultisampleRange* range = static_cast<MultisampleRange*>(soundEditor.currentMultiRange);
+	if (range == nullptr) {
+		return nullptr;
+	}
+
+	if (targetRoundRobinSlot == 0) {
+		return range->getAudioFileHolder();
+	}
+
+	SampleHolderForVoice* holder = range->getVariantHolder(targetRoundRobinSlot);
+	if (holder == nullptr && createIfNeeded && range->canPopulateAlternateSlot(targetRoundRobinSlot - 1)) {
+		holder = range->ensureAlternateHolder(targetRoundRobinSlot - 1);
+		if (holder != nullptr && targetRoundRobinSlot > range->rrCount) {
+			range->rrCount = targetRoundRobinSlot;
+		}
+	}
+
+	return static_cast<AudioFileHolder*>(holder);
+}
+
 Error SampleBrowser::claimAudioFileForInstrument(bool makeWaveTableWorkAtAllCosts) {
 	soundEditor.cutSound();
 
-	AudioFileHolder* holder = soundEditor.getCurrentAudioFileHolder();
-	holder->setAudioFile(nullptr);
-	Error error = getCurrentFilePath(&holder->filePath);
-	if (error != Error::NONE) {
-		return error;
+	// Remember whether this claim is about to create a brand-new alternate slot, so a failed load
+	// can remove it again - an empty slot would otherwise silently mute every Nth trigger.
+	MultisampleRange* rangeForCleanup = nullptr;
+	if (targetRoundRobinSlot > 0 && getCurrentClip()->type != ClipType::AUDIO) {
+		auto* range = static_cast<MultisampleRange*>(soundEditor.currentMultiRange);
+		if (range != nullptr && !range->hasAlternateLoaded(targetRoundRobinSlot - 1)) {
+			rangeForCleanup = range;
+		}
 	}
 
-	return holder->loadFile(soundEditor.currentSource->sampleControls.isCurrentlyReversed(), true, true,
-	                        CLUSTER_ENQUEUE, nullptr, makeWaveTableWorkAtAllCosts);
+	AudioFileHolder* holder = getCurrentInstrumentTargetHolder();
+	if (holder == nullptr) {
+		return Error::INSUFFICIENT_RAM;
+	}
+	holder->setAudioFile(nullptr);
+	Error error = getCurrentFilePath(&holder->filePath);
+	if (error == Error::NONE) {
+		error = holder->loadFile(soundEditor.currentSource->sampleControls.isCurrentlyReversed(), true, true,
+		                         CLUSTER_ENQUEUE, nullptr, makeWaveTableWorkAtAllCosts);
+	}
+
+	if (error != Error::NONE && rangeForCleanup != nullptr
+	    && rangeForCleanup->hasAlternateLoaded(targetRoundRobinSlot - 1)) {
+		rangeForCleanup->clearAlternateSlot(targetRoundRobinSlot - 1);
+	}
+
+	return error;
 }
 
 Error SampleBrowser::claimAudioFileForAudioClip() {
@@ -920,8 +1037,17 @@ removeLoadingAnimationAndGetOut:
 
 		soundEditor.currentSound->killAllVoices(); // We used to only do this if osc type wasn't already SAMPLE...
 
-		bool makeWaveTableWorkAtAllCosts = (mayDoWaveTable == 2) || (mayDoSingleCycle == 2)
-		                                   || (soundEditor.currentSound->getSynthMode() == SynthMode::RINGMOD);
+		bool makeWaveTableWorkAtAllCosts =
+		    (mayDoWaveTable == 2) || (mayDoSingleCycle == 2)
+		    || synth_mode::limitsToRingmoddableOscTypes(soundEditor.currentSound->synthMode);
+
+		// An oscillator with variants can only hold samples: forcing WAVETABLE would convert the whole
+		// oscillator and destroy them. The load menu hides those options; this catches any other route.
+		if (makeWaveTableWorkAtAllCosts && mustLoadAsSample()) {
+			display->removeLoadingAnimation();
+			display->displayPopup(l10n::get(l10n::String::STRING_FOR_PARAMETER_NOT_APPLICABLE));
+			return false;
+		}
 
 		int32_t numTypesTried = 0;
 
@@ -954,7 +1080,7 @@ doLoadAsWaveTable:
 					// If that was what the user really specified they wanted, and we couldn't do it, then we have to
 					// tell them no.
 					if (mayDoWaveTable == 2 || numTypesTried > 1
-					    || (soundEditor.currentSound->getSynthMode() == SynthMode::RINGMOD)) {
+					    || synth_mode::limitsToRingmoddableOscTypes(soundEditor.currentSound->synthMode)) {
 						goto removeLoadingAnimationAndGetOut;
 					}
 
@@ -998,7 +1124,6 @@ doLoadAsWaveTable:
 		else {
 			numTypesTried++;
 doLoadAsSample:
-
 			/*
 			// If multiple Ranges, then forbid the changing from WaveTable to Sample.
 			if (soundEditor.currentSource->ranges.getNumElements() > 1
@@ -1017,11 +1142,22 @@ doLoadAsSample:
 				goto removeLoadingAnimationAndGetOut;
 			}
 
-			Sample* sample = (Sample*)soundEditor.getCurrentAudioFileHolder()->audioFile;
+			// Fetch the holder only after setOscType() and the claim - converting from WAVETABLE reallocates
+			// the ranges array, so any holder pointer taken earlier would dangle.
+			AudioFileHolder* targetHolder = getCurrentInstrumentTargetHolder();
+			if (targetHolder == nullptr) {
+				error = Error::INSUFFICIENT_RAM;
+				goto removeLoadingAnimationAndGetOut;
+			}
+			SampleHolderForVoice* targetSampleHolder = static_cast<SampleHolderForVoice*>(targetHolder);
+
+			Sample* sample = (Sample*)targetHolder->audioFile;
 
 			// If the file was actually clearly a wavetable file, and we're allowed to load one, then go do that
-			// instead.
-			if (mayDoWaveTable && numTypesTried <= 1 && sample->fileExplicitlySpecifiesSelfAsWaveTable) {
+			// instead. Never do this on an oscillator with variants though - converting the source to
+			// WAVETABLE would destroy them all.
+			if (mayDoWaveTable && numTypesTried <= 1 && !mustLoadAsSample()
+			    && sample->fileExplicitlySpecifiesSelfAsWaveTable) {
 				goto doLoadAsWaveTable;
 			}
 
@@ -1029,50 +1165,55 @@ doLoadAsSample:
 
 			int32_t mSec = sample->getLengthInMSec();
 
-			// If 20ms or less, and we're not a kit, then we'd like to be a single-cycle waveform.
-			if (!soundEditor.editingKit() && (mayDoSingleCycle == 2 || (mayDoSingleCycle == 1 && mSec <= 20))) {
+			// Skip repeat-mode inference for alternate round-robin slots — the mode was already set
+			// for the primary slot and should not be overwritten by loading an additional layer.
+			if (targetRoundRobinSlot == 0) {
+				// If 20ms or less, and we're not a kit, then we'd like to be a single-cycle waveform.
+				if (!soundEditor.editingKit() && (mayDoSingleCycle == 2 || (mayDoSingleCycle == 1 && mSec <= 20))) {
 
-				// Ideally, we'd like to use the wavetable engine for this single-cycle-ness
-				if (mayDoWaveTable && numTypesTried <= 1 && sample->numChannels == 1
-				    && sample->lengthInSamples >= kWavetableMinCycleSize
-				    && sample->lengthInSamples <= kWavetableMaxCycleSize) {
+					// Ideally, we'd like to use the wavetable engine for this single-cycle-ness - unless that
+					// would cost the oscillator its variants.
+					if (mayDoWaveTable && numTypesTried <= 1 && !mustLoadAsSample() && sample->numChannels == 1
+					    && sample->lengthInSamples >= kWavetableMinCycleSize
+					    && sample->lengthInSamples <= kWavetableMaxCycleSize) {
 
-					makeWaveTableWorkAtAllCosts = true; // So that the loading functions don't just chicken out when it
-					                                    // doesn't look all that wavetabley.
-					goto doLoadAsWaveTable;
+						makeWaveTableWorkAtAllCosts = true; // So that the loading functions don't just chicken out when
+						                                    // it doesn't look all that wavetabley.
+						goto doLoadAsWaveTable;
+					}
+
+					// Otherwise, set play mode to LOOP, and we'll just do single-cycle as a sample. (This is now pretty
+					// rare.)
+					soundEditor.currentSource->repeatMode = SampleRepeatMode::LOOP;
+					doingSingleCycleNow = true;
 				}
 
-				// Otherwise, set play mode to LOOP, and we'll just do single-cycle as a sample. (This is now pretty
-				// rare.)
-				soundEditor.currentSource->repeatMode = SampleRepeatMode::LOOP;
-				doingSingleCycleNow = true;
-			}
+				// If time stretching or looping on (or we just decided to do single-cycle, above), leave that the case
+				if (soundEditor.currentSource->repeatMode == SampleRepeatMode::STRETCH
+				    || isLoopingRepeatMode(soundEditor.currentSource->repeatMode)) {}
 
-			// If time stretching or looping on (or we just decided to do single-cycle, above), leave that the case
-			if (soundEditor.currentSource->repeatMode == SampleRepeatMode::STRETCH
-			    || soundEditor.currentSource->repeatMode == SampleRepeatMode::LOOP) {}
-
-			// Otherwise...
-			else {
-
-				// If source file had loop points set...
-				if (sample->fileLoopEndSamples) {
-
-					// If this led to an actual loop end pos, with more waveform after it, and the sample's not too
-					// long, we can do a ONCE.
-					if (((MultisampleRange*)soundEditor.currentMultiRange)->sampleHolder.loopEndPos && mSec < 2002) {
-						soundEditor.currentSource->repeatMode = SampleRepeatMode::ONCE;
-					}
-					else {
-						soundEditor.currentSource->repeatMode = SampleRepeatMode::LOOP;
-					}
-				}
-
+				// Otherwise...
 				else {
 
-					// If 2 seconds or less, set play mode to ONCE. Otherwise, CUT.
-					soundEditor.currentSource->repeatMode =
-					    (mSec < 2002) ? SampleRepeatMode::ONCE : SampleRepeatMode::CUT;
+					// If source file had loop points set...
+					if (sample->fileLoopEndSamples) {
+
+						// If this led to an actual loop end pos, with more waveform after it, and the sample's not too
+						// long, we can do a ONCE.
+						if (targetSampleHolder->loopEndPos && mSec < 2002) {
+							soundEditor.currentSource->repeatMode = SampleRepeatMode::ONCE;
+						}
+						else {
+							soundEditor.currentSource->repeatMode = SampleRepeatMode::LOOP;
+						}
+					}
+
+					else {
+
+						// If 2 seconds or less, set play mode to ONCE. Otherwise, CUT.
+						soundEditor.currentSource->repeatMode =
+						    (mSec < 2002) ? SampleRepeatMode::ONCE : SampleRepeatMode::CUT;
+					}
 				}
 			}
 
@@ -1081,34 +1222,37 @@ doLoadAsSample:
 
 				SoundDrum* drum = (SoundDrum*)soundEditor.currentSound;
 
-				autoDetectSideChainSending(drum, soundEditor.currentSource, enteredText.get());
+				// Only rename the drum when loading the primary sample, not an alternate slot.
+				if (targetRoundRobinSlot == 0) {
+					autoDetectSideChainSending(drum, soundEditor.currentSource, enteredText.get());
 
-				// Give Drum no name, momentarily. We don't want it to show up when we're searching for duplicates
-				drum->drumName.clear();
+					// Give Drum no name, momentarily. We don't want it to show up when we're searching for duplicates
+					drum->drumName.clear();
 
-				String newName;
-				if (!numCharsInPrefix || display->haveOLED()) {
-					newName.set(&enteredText);
-				}
-				else {
-					error = newName.set(&enteredText.get()[numCharsInPrefix]);
-					if (error != Error::NONE) {
-						goto removeLoadingAnimationAndGetOut;
+					String newName;
+					if (!numCharsInPrefix || display->haveOLED()) {
+						newName.set(&enteredText);
 					}
-				}
-
-				Kit* kit = getCurrentKit();
-
-				// Ensure Drum name isn't a duplicate, and if need be, make a new name from the fileNamePostPrefix.
-				if (kit->getDrumFromName(newName.get())) {
-
-					error = kit->makeDrumNameUnique(&newName, 2);
-					if (error != Error::NONE) {
-						goto removeLoadingAnimationAndGetOut;
+					else {
+						error = newName.set(&enteredText.get()[numCharsInPrefix]);
+						if (error != Error::NONE) {
+							goto removeLoadingAnimationAndGetOut;
+						}
 					}
-				}
 
-				drum->drumName = newName.get();
+					Kit* kit = getCurrentKit();
+
+					// Ensure Drum name isn't a duplicate, and if need be, make a new name from the fileNamePostPrefix.
+					if (kit->getDrumFromName(newName.get())) {
+
+						error = kit->makeDrumNameUnique(&newName, 2);
+						if (error != Error::NONE) {
+							goto removeLoadingAnimationAndGetOut;
+						}
+					}
+
+					drum->drumName = newName.get();
+				}
 			}
 
 			// If a synth...
@@ -1118,15 +1262,14 @@ doLoadAsSample:
 				if (mayDoPitchDetection) {
 					bool shouldMinimizeOctaves = (soundEditor.currentSource->ranges.getNumElements() == 1);
 
-					((MultisampleRange*)soundEditor.currentMultiRange)
-					    ->sampleHolder.setTransposeAccordingToSamplePitch(shouldMinimizeOctaves, doingSingleCycleNow);
+					targetSampleHolder->setTransposeAccordingToSamplePitch(shouldMinimizeOctaves, doingSingleCycleNow);
 				}
 
 				else {
 					// Otherwise, reset pitch. Popular request, late 2022.
 					// https://forums.synthstrom.com/discussion/4814/v4-0-1-after-loading-a-non-c-sample-into-synth-reloading-the-sample-as-basic-doesnt-reset-pitch
-					((MultisampleRange*)soundEditor.currentMultiRange)->sampleHolder.transpose = 0;
-					((MultisampleRange*)soundEditor.currentMultiRange)->sampleHolder.setCents(0);
+					targetSampleHolder->transpose = 0;
+					targetSampleHolder->setCents(0);
 				}
 			}
 
@@ -1164,21 +1307,7 @@ doLoadAsSample:
 	}
 
 	if (!loadWithoutExiting) {
-		exitAndNeverDeleteDrum();
-
-		if (menuItemHeadingTo != nullptr && parentMenuHeadingTo != nullptr) {
-			if (isUIOpen(&soundEditor)) {
-				closeUI(&soundEditor);
-			}
-
-			parentMenuHeadingTo->focusChild(menuItemHeadingTo);
-			soundEditor.setup(getCurrentClip(), parentMenuHeadingTo);
-			soundEditor.enterOrUpdateSoundEditor(true);
-
-			parentMenuHeadingTo = nullptr;
-			menuItemHeadingTo = nullptr;
-		}
-
+		exitToMenuHeadingTo();
 		uiNeedsRendering(&audioClipView);
 		display->removeWorkingAnimation();
 	}
@@ -1447,8 +1576,16 @@ removeReasonsFromSamplesAndGetOut:
 
 	D_PRINT("loaded from folder: %d", numSamples);
 
-	// If all samples were tagged with the same MIDI note, we get suspicious and delete them.
-	bool discardingMIDINoteFromFile = (numSamples > 1 && commonMIDINote >= 0);
+	// If all samples were tagged with the same MIDI note, we get suspicious and delete them - a
+	// keyboard-spanning library where every file claims the same root note means a broken exporter
+	// stamped them all identically. Exception: with round-robin variants available, a folder of at
+	// most kMaxRoundRobinSlots files all tagged with the same note is exactly the shape of a
+	// deliberately prepared round-robin set (up to 4 takes of one sound), so trust the tags - the
+	// grouping below then stacks them into one zone deterministically, without relying on DSP pitch
+	// detection of e.g. drum transients to land every take on the same note.
+	bool allTaggedWithSameNote = (numSamples > 1 && commonMIDINote >= 0);
+	bool keepingTagsForRoundRobin = allTaggedWithSameNote && numSamples <= kMaxRoundRobinSlots;
+	bool discardingMIDINoteFromFile = allTaggedWithSameNote && !keepingTagsForRoundRobin;
 
 	Sample** sortArea = (Sample**)GeneralMemoryAllocator::get().allocMaxSpeed(numSamples * sizeof(Sample*) * 2);
 	if (!sortArea) {
@@ -1734,6 +1871,273 @@ allSorted:
 	return true;
 }
 
+namespace {
+/// Folder import: the samples of one note, waiting to become one zone - the first as its sample, the rest as its
+/// round-robin variants - once the next note shows where the zone ends.
+struct SampleGroup {
+	static constexpr int32_t kMaxMembers = kMaxSampleTable + 1;
+	Sample* members[kMaxMembers];
+	uint8_t velocities[kMaxMembers];
+	bool hasVelocity[kMaxMembers];
+	int32_t count = 0;
+};
+
+/// Folder import: what the primary samples add up to, for choosing the repeat mode afterwards.
+struct FolderImportTotals {
+	int32_t totalMSec = 0;
+	int32_t numWithFileLoopPoints = 0;
+	int32_t numWithResultingLoopEndPoints = 0;
+};
+
+/// If every member of a multi-sample group carries an explicit "velNNN"-style velocity tag,
+/// split the full 1-127 range between them - boundaries at the midpoints between consecutive
+/// parsed values, mirroring how topNote boundaries are derived from adjacent MIDI notes
+/// - and switch this zone to Velocity mode. A group with any untagged member is left at the
+/// Cycle default with every slot's velocity range at its own 1-127 default: a missing tag
+/// means "assume full velocity" for that one slot, which would match every velocity and make
+/// any split meaningless anyway, so there's no useful partial case to handle here.
+void applyVelocityTags(MultisampleRange* range, const SampleGroup& group) {
+	if (group.count <= 1) {
+		return;
+	}
+	for (int32_t m = 0; m < group.count; m++) {
+		if (!group.hasVelocity[m]) {
+			return;
+		}
+	}
+
+	uint8_t rangeMin[SampleGroup::kMaxMembers];
+	uint8_t rangeMax[SampleGroup::kMaxMembers];
+	// Files sharing a tag are takes of one layer and share its band. If they all share one, there
+	// is only the one layer and nothing for velocity to choose between: leave the zone cycling.
+	if (computeVelocityLayerBoundaries(group.velocities, group.count, rangeMin, rangeMax) > 1) {
+		for (int32_t m = 0; m < group.count; m++) {
+			range->setVelocityRange(m, rangeMin[m], rangeMax[m]);
+		}
+		range->rrMode = MultisampleRange::RRMode::Velocity;
+	}
+}
+
+/// Folder import: what the import keeps about a sample beside it, moved along with it whenever the samples are
+/// reordered.
+struct FolderSample {
+	uint32_t takeKey;     // getSampleTakeKey() of its file name
+	uint8_t numTakes = 0; // On the first take of a sound, how many takes it has (1 for a file on its own). 0 on the
+	                      // sound's other takes.
+	bool hadNote = false; // Synth import: whether it had a note of its own before its sound's takes were put on one
+	float noteShift = 0;  // Synth import: how far its own note was from the one its takes were put on
+};
+
+/// Folder import: a FolderSample for each of `samples`, in the same order, with its take key worked out. nullptr if
+/// there's no memory for it. Free it with delugeDealloc().
+FolderSample* aboutFolderSamples(Sample** samples, int32_t numSamples) {
+	auto* about =
+	    static_cast<FolderSample*>(GeneralMemoryAllocator::get().allocMaxSpeed(numSamples * sizeof(FolderSample)));
+	if (about == nullptr) {
+		return nullptr;
+	}
+	for (int32_t s = 0; s < numSamples; s++) {
+		if (!(s & 31)) {
+			AudioEngine::routineWithClusterLoading();
+		}
+		new (&about[s]) FolderSample{.takeKey = getSampleTakeKey(getFileNameFromEndOfPath(samples[s]->filePath.get()))};
+	}
+	return about;
+}
+
+/// Folder import: gives up on the samples it read in, when there's no memory to go on.
+void dropFolderSamples(Sample** samples, int32_t numSamples) {
+	for (int32_t s = 0; s < numSamples; s++) {
+		samples[s]->removeReason("E393"); // Remove that temporary reason added as the folder was read in
+	}
+	delugeDealloc(samples);
+	display->displayError(Error::INSUFFICIENT_RAM);
+}
+
+/// Folder import: moves the samples after `first` that are takes of the same sound as it (see
+/// areTakesOfSameSample()) up to sit right behind it, keeping the order of everything, and returns how many
+/// takes that makes - at most one zone's worth, which it notes in about[first].numTakes. Any further takes stay
+/// where they are and are gathered on their own. `about` is reordered with `samples`.
+int32_t gatherTakes(Sample** samples, FolderSample* about, int32_t first, int32_t numSamples) {
+	char takeName[kMaxSampleTakeNameLength + 1];
+	getSampleTakeName(getFileNameFromEndOfPath(samples[first]->filePath.get()), takeName, sizeof(takeName));
+	int32_t numTakes = 1;
+	for (int32_t s = first + 1; s < numSamples && numTakes < SampleGroup::kMaxMembers; s++) {
+		// Most files are told apart by their keys alone, without working out their names
+		if (about[s].takeKey != about[first].takeKey
+		    || !isTakeOfSample(takeName, getFileNameFromEndOfPath(samples[s]->filePath.get()))) {
+			continue;
+		}
+		int32_t next = first + numTakes;
+		Sample* take = samples[s];
+		FolderSample aboutTake = about[s];
+		memmove(&samples[next + 1], &samples[next], (s - next) * sizeof(Sample*));
+		memmove(&about[next + 1], &about[next], (s - next) * sizeof(FolderSample));
+		samples[next] = take;
+		about[next] = aboutTake;
+		numTakes++;
+	}
+	about[first].numTakes = numTakes;
+	return numTakes;
+}
+
+/// Synth folder import: puts each sound's takes on one note, so they share a zone - its first take whose note was
+/// found, from its file or by pitch detection - and puts the samples back in order of note. A drum's takes, or a sound
+/// played softly and loudly, are often detected on different notes, or not at all. Takes of one sound stay together
+/// in the order of their names. A folder without takes is left exactly as it was. Each take's own note is kept in
+/// `about`, which is reordered with `samples`, for giveTakesTheirOwnNotes() to put back once the zones are built.
+void putTakesOnOneNote(Sample** samples, FolderSample* about, int32_t numSamples) {
+	bool anyTakes = false;
+	int32_t numSounds = 0;
+	int32_t numTakes;
+	for (int32_t s = 0; s < numSamples; s += numTakes) {
+		if (!(numSounds++ & 15)) {
+			AudioEngine::routineWithClusterLoading();
+		}
+		numTakes = gatherTakes(samples, about, s, numSamples);
+		anyTakes = anyTakes || numTakes > 1;
+		float note = MIDI_NOTE_ERROR;
+		for (int32_t m = 0; m < numTakes && note == MIDI_NOTE_ERROR; m++) {
+			note = samples[s + m]->midiNote;
+		}
+		for (int32_t m = 0; m < numTakes; m++) {
+			Sample* take = samples[s + m];
+			about[s + m].hadNote = (take->midiNote != MIDI_NOTE_ERROR);
+			about[s + m].noteShift = about[s + m].hadNote ? take->midiNote - note : 0;
+			take->midiNote = note;
+		}
+	}
+
+	if (!anyTakes) {
+		return;
+	}
+
+	// An insertion sort, which keeps samples on the same note in the order they're in - so a sound's takes stay
+	// together
+	for (int32_t s = 1; s < numSamples; s++) {
+		Sample* sample = samples[s];
+		FolderSample aboutSample = about[s];
+		int32_t t = s;
+		for (; t > 0 && samples[t - 1]->midiNote > sample->midiNote; t--) {
+			samples[t] = samples[t - 1];
+			about[t] = about[t - 1];
+		}
+		samples[t] = sample;
+		about[t] = aboutSample;
+	}
+}
+
+/// Synth folder import: once the zones are built and tuned, gives each sample back the note it had before
+/// putTakesOnOneNote() - moved by any octave the import corrected since - as a sample keeps its note for as long as
+/// it's in memory, and a later load of the file on its own starts from it.
+void giveTakesTheirOwnNotes(Sample** samples, FolderSample const* about, int32_t numSamples) {
+	for (int32_t s = 0; s < numSamples; s++) {
+		if (!about[s].hadNote) {
+			samples[s]->midiNote = MIDI_NOTE_ERROR;
+		}
+		else if (samples[s]->midiNote != MIDI_NOTE_ERROR) {
+			samples[s]->midiNote += about[s].noteShift;
+		}
+	}
+}
+
+/// Kit folder import: loads a drum's other takes (`takes.members[1]` onwards) into its zone's variant slots and,
+/// if they're tagged with velocities, sets them up as velocity layers. Each take's temporary loading reason is
+/// removed, whether or not there was room for it.
+void loadTakesIntoVariants(MultisampleRange* range, SampleGroup& takes, bool reversed) {
+	for (int32_t m = 1; m < takes.count; m++) {
+		SampleHolderForVoice* holder = range->ensureAlternateHolder(range->rrCount);
+		if (holder == nullptr) {
+			// Out of memory: drop this take and the rest, keeping the slots that did load in step with their tags.
+			for (int32_t d = m; d < takes.count; d++) {
+				takes.members[d]->removeReason("E395");
+			}
+			takes.count = m;
+			break;
+		}
+		range->rrCount++;
+
+		Sample* take = takes.members[m];
+		holder->filePath.set(&take->filePath);
+		holder->setAudioFile(take, reversed, true);
+		take->removeReason("E395"); // Remove that temporary reason we added above
+	}
+
+	applyVelocityTags(range, takes);
+}
+
+/// Finalizes the currently-buffered group into one MultisampleRange (+ alternates for any extra
+/// members), now that `finalTopNote` - the true boundary against the *next* distinct group,
+/// exactly like the single-sample-per-note topNote this replaces - is known. No-op if no group is
+/// pending (e.g. immediately before the very first sample is seen).
+void flushSampleGroup(SampleGroup& group, int32_t finalTopNote, bool doingSingleCycle, int32_t& rangeIndex,
+                      int32_t& previousGroupTopNote, FolderImportTotals& totals) {
+	if (group.count == 0) {
+		return;
+	}
+
+	MultisampleRange* range;
+	if (rangeIndex == 0) {
+		range = (MultisampleRange*)soundEditor.currentMultiRange;
+	}
+	else {
+		if (soundEditor.currentSource->ranges.elementSize != sizeof(MultisampleRange)) {
+			FREEZE_WITH_ERROR("E431");
+		}
+		range = (MultisampleRange*)soundEditor.currentSource->ranges.insertMultiRange(
+		    rangeIndex); // We know it's gonna succeed
+	}
+
+	// Sounds whose zones are kept apart can be on one note: each zone still gets at least one key of its own
+	finalTopNote = std::max(finalTopNote, previousGroupTopNote + 1);
+
+	D_PRINT("top note:  %d", finalTopNote);
+
+	range->topNote = finalTopNote;
+	bool rangeCoversJustOneNote = (finalTopNote == previousGroupTopNote + 1);
+
+	for (int32_t m = 0; m < group.count; m++) {
+		Sample* memberSample = group.members[m];
+
+		SampleHolderForVoice* holder = (m == 0) ? &range->sampleHolder : range->ensureAlternateHolder(range->rrCount);
+		if (holder == nullptr) {
+			// Out of memory partway through a group - drop this one, same as any other dropped sample.
+			memberSample->removeReason("E394");
+			continue;
+		}
+		if (m > 0) {
+			range->rrCount++;
+		}
+
+		holder->filePath.set(&memberSample->filePath);
+		holder->setAudioFile(memberSample, soundEditor.currentSource->sampleControls.isCurrentlyReversed(), true);
+		holder->setTransposeAccordingToSamplePitch(false, doingSingleCycle, rangeCoversJustOneNote, finalTopNote);
+
+		// Only the primary feeds the folder-wide length/loop-point stats used below to guess a
+		// sensible repeat mode - matching how only one sample per note ever fed them before.
+		if (m == 0) {
+			totals.totalMSec += memberSample->getLengthInMSec();
+			if (memberSample->fileLoopEndSamples) {
+				totals.numWithFileLoopPoints++;
+			}
+			if (holder->loopEndPos) {
+				totals.numWithResultingLoopEndPoints++;
+			}
+		}
+
+		if (ALPHA_OR_BETA_VERSION && memberSample->numReasonsToBeLoaded <= 0) {
+			FREEZE_WITH_ERROR("E216"); // I put this here to try and catch an E004 Luc got
+		}
+		memberSample->removeReason("E394"); // Remove that temporary reason we added above
+	}
+
+	applyVelocityTags(range, group);
+
+	rangeIndex++;
+	previousGroupTopNote = finalTopNote;
+}
+} // namespace
+
 bool SampleBrowser::importFolderAsMultisamples() {
 
 	AudioEngine::stopAnyPreviewing();
@@ -1752,6 +2156,13 @@ doReturnFalse:
 	}
 
 	D_PRINTLN("loaded and sorted samples");
+
+	FolderSample* about = aboutFolderSamples(sortArea, numSamples);
+	if (about == nullptr) {
+		dropFolderSamples(sortArea, numSamples);
+		goto doReturnFalse;
+	}
+	putTakesOnOneNote(sortArea, about, numSamples);
 
 	AudioEngine::routineWithClusterLoading();
 
@@ -1779,6 +2190,7 @@ doReturnFalse:
 #endif
 				thisSample->removeReason("E393"); // Remove that temporary reason we added above
 			}
+			delugeDealloc(about);
 			delugeDealloc(sortArea);
 			display->displayError(Error::INSUFFICIENT_RAM);
 			goto doReturnFalse;
@@ -1838,15 +2250,10 @@ doReturnFalse:
 
 skipOctaveCorrection:
 
-	int32_t rangeIndex = 0; // Keep this different to the sample index, just in case we need to skip a sample because it
-	                        // has the same pitch as a previous one. Skipping a range would leave our rangeArray with
-	                        // unused space allocated, but that's ok
+	int32_t rangeIndex = 0; // Keep this different to the sample index, since several samples sharing a note become
+	                        // round-robin alternates of one range rather than each getting their own.
 
-	int32_t lastTopNote = MIDI_NOTE_ERROR;
-
-	int32_t totalMSec = 0;
-	int32_t numWithFileLoopPoints = 0;
-	int32_t numWithResultingLoopEndPoints = 0;
+	FolderImportTotals totals;
 
 	if (soundEditor.currentSource->oscType != OscType::SAMPLE) {
 		soundEditor.currentSound->killAllVoices();
@@ -1854,6 +2261,22 @@ skipOctaveCorrection:
 	}
 
 	D_PRINTLN("creating ranges");
+
+	// The first range may already carry round-robin alternates and a mode/velocity configuration
+	// from earlier manual use (only ranges[1..] got deleted above) - the loop below is about to
+	// repopulate it from the folder's contents, so start from a clean slate rather than mixing stale
+	// alternate data with the newly imported set.
+	static_cast<MultisampleRange*>(soundEditor.currentMultiRange)->clearAllAlternates(*soundEditor.currentSound);
+
+	// Samples that share a note become round-robin alternates of one shared range instead of each
+	// getting - or, as used to happen, silently losing - their own range. A group holds at most
+	// kMaxSampleTable + 1 samples (one primary + up to 3 alternates); any further same-note
+	// sample is dropped, the same as every duplicate used to be before this existed.
+	SampleGroup group;
+	int32_t groupNote = 0;         // this group's own rounded note - valid once group.count > 0
+	float groupPrimaryNote = 0.0f; // the group's primary's own raw detected note, for boundary math
+	bool groupIsTakes = false;     // whether the group is a sound's takes (see putTakesOnOneNote())
+	int32_t previousGroupTopNote = MIDI_NOTE_ERROR;
 
 	for (int32_t s = 0; s < numSamples; s++) {
 
@@ -1869,59 +2292,46 @@ skipOctaveCorrection:
 			continue;
 		}
 
-		int32_t topNote = 32767;
+		int32_t thisNoteRounded = (int32_t)roundf(thisSample->midiNote);
+		// A sound's takes keep their zone to themselves: another sound detected on their note gets a zone of its own.
+		// Files that are no one's takes share a zone if they're on one note, as ever.
+		bool startsOtherSound = about[s].numTakes > 1 || (about[s].numTakes == 1 && groupIsTakes);
+		bool startsNewGroup = (group.count == 0) || (thisNoteRounded != groupNote) || startsOtherSound;
 
-		if (s < numSamples - 1) {
-			Sample* nextSample = sortArea[s + 1];
+		char const* fileNameOnly = getFileNameFromEndOfPath(thisSample->filePath.get());
 
-			float midPoint = (thisSample->midiNote + nextSample->midiNote) * 0.5;
-			topNote = midPoint; // Round down
-			if (topNote <= lastTopNote) {
-				D_PRINTLN("skipping sample cos %d <= %d", topNote, lastTopNote);
-				// TODO: shouldn't we remove a reason here?
-				continue;
+		if (startsNewGroup) {
+			if (group.count > 0) {
+				// The previous group now knows its true extent: up to the midpoint with this sample,
+				// exactly the boundary a single-sample-per-note zone would have gotten before.
+				int32_t finalTopNote = (int32_t)((groupPrimaryNote + thisSample->midiNote) * 0.5f);
+				flushSampleGroup(group, finalTopNote, doingSingleCycle, rangeIndex, previousGroupTopNote, totals);
 			}
-		}
 
-		MultisampleRange* range;
-		if (rangeIndex == 0) {
-			range = (MultisampleRange*)soundEditor.currentMultiRange;
+			groupNote = thisNoteRounded;
+			groupPrimaryNote = thisSample->midiNote;
+			groupIsTakes = about[s].numTakes > 1;
+			group.members[0] = thisSample;
+			group.hasVelocity[0] = tryParseVelocityFromFilename(fileNameOnly, &group.velocities[0]);
+			group.count = 1;
+		}
+		else if (group.count < SampleGroup::kMaxMembers) {
+			group.members[group.count] = thisSample;
+			group.hasVelocity[group.count] = tryParseVelocityFromFilename(fileNameOnly, &group.velocities[group.count]);
+			group.count++;
 		}
 		else {
-			if (soundEditor.currentSource->ranges.elementSize != sizeof(MultisampleRange)) {
-				FREEZE_WITH_ERROR("E431");
-			}
-			range = (MultisampleRange*)soundEditor.currentSource->ranges.insertMultiRange(
-			    rangeIndex); // We know it's gonna succeed
+			D_PRINTLN("dropping sample beyond the %d-deep round-robin slot limit for this note",
+			          SampleGroup::kMaxMembers);
+			thisSample->removeReason("E394");
 		}
-
-		D_PRINT("top note:  %d", topNote);
-
-		range->topNote = topNote;
-
-		range->sampleHolder.filePath.set(&thisSample->filePath);
-		range->sampleHolder.setAudioFile(thisSample, soundEditor.currentSource->sampleControls.isCurrentlyReversed(),
-		                                 true);
-		bool rangeCoversJustOneNote = (topNote == lastTopNote + 1);
-		range->sampleHolder.setTransposeAccordingToSamplePitch(false, doingSingleCycle, rangeCoversJustOneNote,
-		                                                       topNote);
-
-		totalMSec += thisSample->getLengthInMSec();
-		if (thisSample->fileLoopEndSamples) {
-			numWithFileLoopPoints++;
-		}
-		if (range->sampleHolder.loopEndPos) {
-			numWithResultingLoopEndPoints++;
-		}
-
-		if (ALPHA_OR_BETA_VERSION && thisSample->numReasonsToBeLoaded <= 0) {
-			FREEZE_WITH_ERROR("E216"); // I put this here to try and catch an E004 Luc got
-		}
-		thisSample->removeReason("E394"); // Remove that temporary reason we added above
-
-		rangeIndex++;
-		lastTopNote = topNote;
 	}
+
+	flushSampleGroup(group, 32767, doingSingleCycle, rangeIndex, previousGroupTopNote,
+	                 totals); // The very last group always extends to the top, same as a lone final sample did before.
+
+	giveTakesTheirOwnNotes(sortArea, about, numSamples);
+	delugeDealloc(about);
 
 	numSamples = rangeIndex;
 
@@ -1937,14 +2347,14 @@ skipOctaveCorrection:
 
 	audioFileIsNowSet();
 
-	int32_t averageMSec = totalMSec / numSamples;
+	int32_t averageMSec = totals.totalMSec / numSamples;
 
 	// If source files had loop points set...
-	if (numWithFileLoopPoints * 2 >= numSamples) {
+	if (totals.numWithFileLoopPoints * 2 >= numSamples) {
 
 		// If this led to an actual loop end pos, with more waveform after it, and the sample's not too long, we can do
 		// a ONCE
-		if (numWithResultingLoopEndPoints * 2 >= numSamples && averageMSec < 2002) {
+		if (totals.numWithResultingLoopEndPoints * 2 >= numSamples && averageMSec < 2002) {
 			soundEditor.currentSource->repeatMode = SampleRepeatMode::ONCE;
 		}
 		else {
@@ -1985,6 +2395,12 @@ doReturnFalse:
 		return false;
 	}
 
+	FolderSample* about = aboutFolderSamples(sortArea, numSamples);
+	if (about == nullptr) {
+		dropFolderSamples(sortArea, numSamples);
+		goto doReturnFalse;
+	}
+
 	Kit* kit = getCurrentKit();
 	SoundDrum* firstDrum = (SoundDrum*)soundEditor.currentSound;
 
@@ -1992,7 +2408,20 @@ doReturnFalse:
 	{
 		ModelStackWithThreeMainThings* modelStack = soundEditor.getCurrentModelStack(modelStackMemory);
 
-		for (int32_t s = 0; s < numSamples; s++) {
+		// One row per drum. Samples that are takes of the same drum - their names match once take tags ("rr1",
+		// "var1") and velocity tags ("vel40") are taken out - go into that row's variant slots, as a synth's folder
+		// import does for samples on the same note.
+		int32_t numTakes;
+		for (int32_t s = 0; s < numSamples; s += numTakes) {
+
+			numTakes = gatherTakes(sortArea, about, s, numSamples);
+			SampleGroup takes;
+			for (int32_t m = 0; m < numTakes; m++) {
+				takes.members[m] = sortArea[s + m];
+				char const* takeName = getFileNameFromEndOfPath(takes.members[m]->filePath.get());
+				takes.hasVelocity[m] = tryParseVelocityFromFilename(takeName, &takes.velocities[m]);
+			}
+			takes.count = numTakes;
 
 			Sample* thisSample = sortArea[s];
 
@@ -2005,18 +2434,21 @@ doReturnFalse:
 
 				drum = firstDrum;
 				source = &drum->sources[0];
-				range = source->getOrCreateFirstRange();
-				if (!range) {
-getOut:
-					staticDIR.close();
-					display->displayError(Error::INSUFFICIENT_RAM);
-					goto doReturnFalse;
-				}
 
-				// Ensure osc type is "sample". For the later drums, calling setupAsSample() does this same thing
+				// Ensure osc type is "sample". For the later drums, calling setupAsSample() does this same thing.
+				// Done before fetching the range: changing type rebuilds every range at a new address.
 				if (soundEditor.currentSource->oscType != OscType::SAMPLE) {
 					soundEditor.currentSound->killAllVoices();
 					soundEditor.currentSource->setOscType(OscType::SAMPLE);
+				}
+
+				range = source->getOrCreateFirstRange();
+				if (!range) {
+getOut:
+					delugeDealloc(about);
+					staticDIR.close();
+					display->displayError(Error::INSUFFICIENT_RAM);
+					goto doReturnFalse;
 				}
 
 				ParamCollectionSummary* summary = modelStack->paramManager->getPatchedParamSetSummary();
@@ -2035,6 +2467,12 @@ getOut:
 				}
 
 				drum->killAllVoices();
+
+				// This drum is reused for the first sample of the new kit. Any round-robin variants it had
+				// would otherwise stay, and it would alternate between the new sample and them.
+				if (source->hasMultisampleRanges()) {
+					static_cast<MultisampleRange*>(range)->clearAllAlternates(*drum);
+				}
 			}
 
 			// Or, for subsequent samples...
@@ -2076,18 +2514,45 @@ getOut:
 			holder->filePath.set(&thisSample->filePath);
 			holder->setAudioFile(thisSample, source->sampleControls.isCurrentlyReversed(), true);
 
+			if (numTakes > 1 && source->hasMultisampleRanges()) {
+				loadTakesIntoVariants(static_cast<MultisampleRange*>(range), takes,
+				                      source->sampleControls.isCurrentlyReversed());
+			}
+			else {
+				for (int32_t m = 1; m < numTakes; m++) {
+					takes.members[m]->removeReason("E395");
+				}
+			}
+
 			autoDetectSideChainSending(drum, source, thisSample->filePath.get());
 
 			String newName;
-			Error error = newName.set(&thisSample->filePath.get()[prefixAndDirLength]);
-			if (error == Error::NONE) {
-
-				char const* newNameChars = newName.get();
-				char const* dotAddress = strrchr(newNameChars, '.');
-				if (dotAddress) {
-					int32_t dotPos = (uintptr_t)dotAddress - (uintptr_t)newNameChars;
-					newName.shorten(dotPos);
+			Error error;
+			char const* filePathChars = thisSample->filePath.get();
+			char const* fileName = getFileNameFromEndOfPath(filePathChars);
+			// The prefix every file in the folder shares, which the drum names leave out
+			int32_t prefixLength = prefixAndDirLength - (int32_t)(fileName - filePathChars);
+			char takeName[kMaxSampleTakeNameLength + 1];
+			int32_t takeNameLength = getSampleTakeName(fileName, takeName, sizeof(takeName));
+			if (numTakes > 1 && takeNameLength > 0) {
+				// Named after the drum rather than its first take. Leave the shared prefix out too, unless that's
+				// all the name is - as it is when the folder holds just this drum's takes.
+				bool startsWithPrefix =
+				    prefixLength > 0 && prefixLength < takeNameLength && strncmp(takeName, fileName, prefixLength) == 0;
+				error = newName.set(startsWithPrefix ? &takeName[prefixLength] : takeName);
+			}
+			else {
+				error = newName.set(&filePathChars[prefixAndDirLength]);
+				if (error == Error::NONE) {
+					char const* newNameChars = newName.get();
+					char const* dotAddress = strrchr(newNameChars, '.');
+					if (dotAddress) {
+						int32_t dotPos = (uintptr_t)dotAddress - (uintptr_t)newNameChars;
+						newName.shorten(dotPos);
+					}
 				}
+			}
+			if (error == Error::NONE) {
 
 				if (kit->getDrumFromName(newName.get())) {
 					error = kit->makeDrumNameUnique(&newName, 2);
@@ -2111,6 +2576,7 @@ skipNameStuff:
 			thisSample->removeReason("E395");
 		}
 
+		delugeDealloc(about);
 		delugeDealloc(sortArea);
 	}
 
@@ -2197,3 +2663,5 @@ bool SampleBrowser::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth
 
 	return (qwertyVisible || currentlyShowingSamplePreview);
 }
+
+} // namespace deluge::gui

@@ -59,6 +59,7 @@
 #include "model/clip/clip_instance.h"
 #include "model/clip/instrument_clip.h"
 #include "model/clip/instrument_clip_minder.h"
+#include "model/consequence/consequence_section_reorder.h"
 #include "model/instrument/instrument.h"
 #include "model/instrument/melodic_instrument.h"
 #include "model/note/note_row.h"
@@ -83,7 +84,9 @@
 #include "util/try.h"
 #include <algorithm>
 #include <cstdint>
+#include <gsl/gsl>
 #include <new>
+#include <utility>
 
 extern "C" {
 #include "RZA1/uart/sio_char.h"
@@ -92,7 +95,9 @@ extern "C" {
 using namespace deluge;
 using namespace gui;
 
-PLACE_SDRAM_BSS SessionView sessionView{};
+namespace deluge::gui {
+
+SessionView sessionView{};
 
 namespace {
 // Keyboard view's sidebar columns morph to/from the Session colours of the clip's row. The mute colour PadLEDs
@@ -232,7 +237,9 @@ ActionResult SessionView::buttonAction(deluge::hid::Button b, bool on, bool inCa
 			if (inCardRoutine) {
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}
-			transitionToViewForClip(); // May fail if no currentClip
+			// Enter the held clip, which a green-mode press may not have selected yet. Otherwise the current clip.
+			// May fail if there is none
+			transitionToViewForClip(currentUIMode == UI_MODE_CLIP_PRESSED_IN_SONG_VIEW ? getClipForLayout() : nullptr);
 		}
 	}
 
@@ -514,7 +521,7 @@ moveAfterClipInstance:
 					beginEditingSectionRepeatsNum();
 				}
 				else {
-					currentSong->sections[sectionPressed].numRepetitions = 0;
+					currentSong->sections[sectionPressed].num_repetitions = 0;
 					drawSectionRepeatNumber();
 				}
 			}
@@ -524,7 +531,7 @@ moveAfterClipInstance:
 			}
 			else if (currentUIMode == UI_MODE_CLIP_PRESSED_IN_SONG_VIEW) {
 				actionLogger.deleteAllLogs();
-				performActionOnPadRelease = false;
+				markClipPressAsHold();
 
 				Clip* clip = getClipForLayout();
 				if (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
@@ -540,24 +547,25 @@ moveAfterClipInstance:
 				}
 			}
 			else if (currentUIMode == UI_MODE_NONE) {
-				if (session.hasPlaybackActive()) {
-					if (session.launchEventAtSwungTickCount) {
-						session.cancelAllArming();
-						session.cancelAllLaunchScheduling();
-						session.lastSectionArmed = 255;
-						if (display->haveOLED()) {
-							renderUIsForOled();
-						}
-						else {
-							redrawNumericDisplay();
-						}
-						requestRendering(this, 0, 0xFFFFFFFF);
+				if (session.hasPlaybackActive() && session.launchEventAtSwungTickCount) {
+					// Pressing select while launches are pending cancels them. The song menu opens on the next press.
+					session.cancelAllArming();
+					session.cancelAllLaunchScheduling();
+					session.lastSectionArmed = 255;
+					if (display->haveOLED()) {
+						renderUIsForOled();
 					}
+					else {
+						redrawNumericDisplay();
+					}
+					requestRendering(this, 0, 0xFFFFFFFF);
 				}
-				// open Song FX menu
-				display->setNextTransitionDirection(1);
-				soundEditor.setup();
-				openUI(&soundEditor);
+				else {
+					// open Song FX menu
+					display->setNextTransitionDirection(1);
+					soundEditor.setup();
+					openUI(&soundEditor);
+				}
 			}
 		}
 	}
@@ -634,7 +642,7 @@ doActualSimpleChange:
 							if (instrument->type != newOutputType) {
 								Instrument* newInstrument = currentSong->changeOutputType(instrument, newOutputType);
 								if (newInstrument) {
-									view.displayOutputName(newInstrument);
+									view.displayOutputName(newInstrument, true, clip);
 									view.setActiveModControllableTimelineCounter(newInstrument->getActiveClip());
 								}
 							}
@@ -1091,6 +1099,16 @@ void SessionView::clipPressEnded() {
 	}
 
 	if (isUIModeActive(UI_MODE_HOLDING_SECTION_PAD)) {
+		// A mode-pad press cancels an unconfirmed section move. Restore the normal
+		// viewport here too, but only redraw if snapping back actually changes it.
+		if (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
+			gridFinishSectionMove(false);
+			const auto scroll_y = std::clamp<int32_t>(currentSong->songGridScrollY, 0, kMaxNumSections - kGridHeight);
+			if (scroll_y != currentSong->songGridScrollY) {
+				currentSong->songGridScrollY = scroll_y;
+				requestRendering(getRootUI(), 0xFFFFFFFF, 0xFFFFFFFF);
+			}
+		}
 		exitUIMode(UI_MODE_HOLDING_SECTION_PAD);
 		if (display->haveOLED()) {
 			deluge::hid::display::OLED::removePopup();
@@ -1112,6 +1130,16 @@ void SessionView::clipPressEnded() {
 		display->popupTextTemporary("COPY CANCELED");
 	}
 	gridResetPresses();
+
+	if (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
+		// Reordering keeps the held column under the finger, temporarily allowing overscroll.
+		const auto scroll = std::clamp<int32_t>(currentSong->songGridScrollX, 0,
+		                                        std::max<int32_t>(0, gridTrackCount() - kDisplayWidth + 1));
+		if (scroll != currentSong->songGridScrollX) {
+			currentSong->songGridScrollX = scroll;
+			requestRendering(getRootUI());
+		}
+	}
 
 	currentUIMode = UI_MODE_NONE;
 	view.setActiveModControllableTimelineCounter(currentSong);
@@ -1244,7 +1272,7 @@ ActionResult SessionView::timerCallback() {
 }
 
 void SessionView::drawSectionRepeatNumber() {
-	int32_t number = currentSong->sections[sectionPressed].numRepetitions;
+	int32_t number = currentSong->sections[sectionPressed].num_repetitions;
 	char const* outputText;
 	if (display->haveOLED()) {
 		char buffer[21];
@@ -1293,14 +1321,8 @@ void SessionView::commandChangeSectionRepeats(int8_t offset) {
 		beginEditingSectionRepeatsNum();
 	}
 	else {
-		int16_t* numRepetitions = &currentSong->sections[sectionPressed].numRepetitions;
-		*numRepetitions += offset;
-		if (*numRepetitions > 9999) {
-			*numRepetitions = 9999;
-		}
-		else if (*numRepetitions < -2) {
-			*numRepetitions = -2;
-		}
+		int16_t& num_repetitions = currentSong->sections[sectionPressed].num_repetitions;
+		num_repetitions = static_cast<int16_t>(std::clamp<int32_t>(num_repetitions + offset, -2, 9999));
 		drawSectionRepeatNumber();
 	}
 }
@@ -1331,7 +1353,7 @@ void SessionView::commandChangeClipPreset(int8_t offset) {
 		}
 		case SessionLayoutType::SessionLayoutTypeGrid: {
 			Output* oldOutput = clip->output;
-			Output* newOutput = currentSong->navigateThroughPresetsForInstrument(oldOutput, offset);
+			Output* newOutput = currentSong->navigateThroughPresetsForInstrument(oldOutput, offset, clip);
 			if (oldOutput != newOutput) {
 				view.setActiveModControllableTimelineCounter(newOutput->getActiveClip());
 				requestRendering(this, 0xFFFFFFFF, 0xFFFFFFFF);
@@ -1424,6 +1446,15 @@ ActionResult SessionView::verticalEncoderAction(int32_t offset, bool inCardRouti
 
 	if (currentUIMode == UI_MODE_NONE && Buttons::isButtonPressed(deluge::hid::button::Y_ENC)) {
 		currentSong->commandTranspose(offset);
+	}
+	else if (currentUIMode == UI_MODE_HOLDING_SECTION_PAD
+	         && currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
+		// Holding a section changes vertical scrolling into section reordering.
+		// Defer the edit while card access is in progress, as with other structural edits.
+		if (inCardRoutine || sdRoutineLock) {
+			return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+		}
+		return gridMoveSection(offset);
 	}
 	else if (currentUIMode == UI_MODE_NONE || currentUIMode == UI_MODE_CLIP_PRESSED_IN_SONG_VIEW
 	         || currentUIMode == UI_MODE_VIEWING_RECORD_ARMING
@@ -1573,7 +1604,8 @@ void SessionView::drawSectionSquare(uint8_t yDisplay, RGB thisImage[]) {
 		}
 
 		else {
-			thisColour = defaultClipSectionColours[clip->section];
+			// Row view must use the section's stored colour, which follows it when reordered.
+			thisColour = currentSong->sections[clip->section].getColour();
 
 			// If user assigning MIDI controls and has this section selected, flash to half brightness
 			if (view.midiLearnFlashOn && currentSong
@@ -1929,7 +1961,12 @@ void SessionView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) 
 
 	UI* currentUI = getCurrentUI();
 	if (currentUIMode == UI_MODE_CLIP_PRESSED_IN_SONG_VIEW) {
-		view.displayOutputName(getCurrentClip()->output, true, getCurrentClip());
+		// Name the pressed clip, which a green-mode tap doesn't make the current clip
+		Clip* clip = getClipForLayout();
+		if (clip == nullptr) {
+			clip = getCurrentClip();
+		}
+		view.displayOutputName(clip->output, true, clip);
 	}
 	else if (currentUI != &performanceView) {
 		renderViewDisplay();
@@ -2215,9 +2252,7 @@ ramError:
 void SessionView::graphicsRoutine() {
 	potentiallyUpdateCompressorLEDs();
 
-	if (view.potentiallyRenderVUMeter(PadLEDs::image)) {
-		PadLEDs::sendOutSidebarColours();
-	}
+	view.potentiallyRenderAndSendVUMeter();
 
 	if (display->haveOLED()) {
 		displayPotentialTempoChange(this);
@@ -2242,7 +2277,8 @@ void SessionView::graphicsRoutine() {
 	}
 
 	uint8_t tickSquares[kDisplayHeight];
-	uint8_t colours[kDisplayHeight];
+	// Only set for rows that are recording. The rest must still be a valid index into PadLEDs' flash colours
+	uint8_t colours[kDisplayHeight] = {0};
 	int32_t newTickSquare;
 
 	bool anyLinearRecordingOnThisScreen = false;
@@ -2654,7 +2690,7 @@ void SessionView::flashPlayRoutine() {
 
 void SessionView::modEncoderButtonAction(uint8_t whichModEncoder, bool on) {
 	UI::modEncoderButtonAction(whichModEncoder, on);
-	performActionOnPadRelease = false;
+	markClipPressAsHold();
 }
 
 void SessionView::modButtonAction(uint8_t whichButton, bool on) {
@@ -2741,7 +2777,9 @@ bool SessionView::renderRow(ModelStack* modelStack, uint8_t yDisplay, RGB thisIm
 	if (clip) {
 
 		// If user assigning MIDI controls and this Clip has a command assigned, flash pink
-		if (view.midiLearnFlashOn && ((Instrument*)clip->output)->midiInput.containsSomething()) {
+		// (An audio track's output isn't an Instrument, so has no MIDI input to learn)
+		if (view.midiLearnFlashOn && clip->output->type != OutputType::AUDIO
+		    && ((Instrument*)clip->output)->midiInput.containsSomething()) {
 
 			for (int32_t xDisplay = 0; xDisplay < kDisplayWidth; xDisplay++) {
 				// We halve the intensity of the brightness in this case, because a lot of pads will be lit, it
@@ -3153,7 +3191,7 @@ void SessionView::midiLearnFlash() {
 }
 
 void SessionView::modEncoderAction(int32_t whichModEncoder, int32_t offset) {
-	performActionOnPadRelease = false;
+	markClipPressAsHold();
 
 	if (getCurrentUI() == this) { // This routine may also be called from the Arranger view
 		ClipNavigationTimelineView::modEncoderAction(whichModEncoder, offset);
@@ -3171,6 +3209,39 @@ Clip* SessionView::getClipForLayout() {
 		return getClipOnScreen(selectedClipYDisplay);
 	}
 	}
+}
+
+bool SessionView::gridPressIsStillTap() {
+	return performActionOnPadRelease && isShortPress(selectedClipTimePressed);
+}
+
+Clip* SessionView::getClipForSelection() {
+	if (gridClipSelectionPending && gridPressIsStillTap()) {
+		return nullptr;
+	}
+	return getClipForLayout();
+}
+
+void SessionView::markClipPressAsHold() {
+	performActionOnPadRelease = false;
+	gridSelectPressedClipIfHeld();
+}
+
+void SessionView::gridSelectPressedClipIfHeld() {
+	if (!gridClipSelectionPending || gridPressIsStillTap()) {
+		return;
+	}
+	gridClipSelectionPending = false;
+	Clip* clip = getClipForLayout();
+	if (clip == nullptr) {
+		return;
+	}
+	gridSelectClipForPulsing(*clip);
+	currentSong->setCurrentClip(clip);
+	// Redraw the grid so the previously selected clip loses its pulse colour
+	requestRendering(this, 0xFFFFFFFF, 0xFFFFFFFF);
+	// MIDI follow now targets this clip, so refresh the controller's values
+	view.sendMidiFollowFeedback();
 }
 
 int32_t SessionView::getClipIndexForLayout() {
@@ -3295,20 +3366,29 @@ bool SessionView::gridRenderSidebar(uint32_t whichRows, RGB image[][kDisplayWidt
 			occupancyMask[y][sectionColumnIndex] = 64;
 
 			auto section = gridSectionFromY(y);
-			RGB& ptrSectionColour = image[y][sectionColumnIndex];
+			RGB& section_colour = image[y][sectionColumnIndex];
+			// Moving a held section can expose rows outside the section range. Leave those
+			// section pads dark without indexing the sections array; mode pads still render.
+			if (section < 0) {
+				section_colour = colours::black;
+				occupancyMask[y][sectionColumnIndex] = 0;
+				gridRenderActionModes(y, image, occupancyMask);
+				continue;
+			}
 
-			ptrSectionColour = defaultClipSectionColours[gridSectionFromY(y)];
+			// Use the colour carried by the section rather than its current row number.
+			section_colour = currentSong->sections[section].getColour();
 
 			if (view.midiLearnFlashOn && gridModeActive == SessionGridModeLaunch) {
 				// MIDI colour if necessary
 				if (currentSong->sections[section].launchMIDICommand.containsSomething()) {
-					ptrSectionColour = colours::midi_command;
+					section_colour = colours::midi_command;
 				}
 
 				else {
 					// If user assigning MIDI controls and has this section selected, flash to half brightness
 					if (currentSong && view.learnedThing == &currentSong->sections[section].launchMIDICommand) {
-						ptrSectionColour = ptrSectionColour.dim();
+						section_colour = section_colour.dim();
 					}
 				}
 			}
@@ -3552,6 +3632,9 @@ Clip* SessionView::gridCreateClipInTrack(Output* targetOutput) {
 
 	// New method is cloning full clip and emptying it
 	Clip* newClip = gridCloneClip(sourceClip);
+	if (newClip == nullptr) {
+		return nullptr; // Out of memory (gridCloneClip() has shown the error), as gridCreateClip() handles it
+	}
 
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
 	ModelStackWithTimelineCounter* modelStack =
@@ -3721,9 +3804,9 @@ void SessionView::copyClipName(Clip* source, Clip* target, Output* targetOutput)
 	if (source->name.isEmpty()) {
 		return;
 	}
-	// Start from the original clip name. We have max 12 sections, so being able to append
-	// a two digit number is enough.
-	DEF_STACK_STRING_BUF(newName, source->name.getLength() + 2);
+	// Start from the original clip name. A number gets appended (replacing any trailing digits) until the name is
+	// unique, and that number isn't bounded by the section count, so leave room for any int32 plus the terminator.
+	DEF_STACK_STRING_BUF(newName, source->name.getLength() + 12);
 	newName.append(source->name.get());
 	// If the name already exists on the target output, we'll append a number. We start from 2,
 	// because "BRIDGE" & "BRIDGE2" make more sense than "BRIDGE" & "BRIDGE1".
@@ -3871,12 +3954,14 @@ Clip* SessionView::gridCreateClip(uint32_t targetSection, Output* targetOutput, 
 					display->displayPopup(l10n::get(l10n::String::STRING_FOR_SWITCHING_TO_TRACK_FAILED));
 				}
 				else {
+					// Only a new output takes the source's settings. cloneFrom() copies its baselines too, which would
+					// change the values of every clip already on an existing target track.
+					newOutput->cloneFrom(static_cast<AudioOutput*>(sourceClip->output));
 					targetOutput = newOutput;
 				}
 			}
 
 			if (targetOutput && targetOutput != sourceClip->output && targetOutput->type == OutputType::AUDIO) {
-				((AudioOutput*)targetOutput)->cloneFrom((AudioOutput*)(sourceClip->output));
 				newAudioClip->setOutput(modelStack, targetOutput);
 			}
 		}
@@ -3919,7 +4004,7 @@ void SessionView::gridClonePad(uint32_t sourceX, uint32_t sourceY, uint32_t targ
 
 void SessionView::gridStartSection(uint32_t section, bool instant) {
 	if (instant) {
-		currentSong->turnSoloingIntoJustPlaying(currentSong->sections[section].numRepetitions > -1);
+		currentSong->turnSoloingIntoJustPlaying(currentSong->sections[section].num_repetitions > -1);
 
 		for (int32_t idxClip = 0; idxClip < currentSong->sessionClips.getNumElements(); ++idxClip) {
 			Clip* clip = currentSong->sessionClips.getClipAtIndex(idxClip);
@@ -3940,6 +4025,96 @@ void SessionView::gridStartSection(uint32_t section, bool instant) {
 	}
 }
 
+// Swaps the held section (and all of its clips, settings and references) with its neighbour.
+// Turning clockwise moves the section up the grid (towards lower section numbers).
+ActionResult SessionView::gridMoveSection(int32_t offset) {
+	if (offset == 0 || sectionPressed >= kMaxNumSections) {
+		return ActionResult::DEALT_WITH;
+	}
+
+	// Only move when the selected section pad is the sole pad being held.
+	const int32_t section_y = gridYFromSection(sectionPressed);
+	if (!matrixDriver.isPadPressed(kDisplayWidth, section_y)) {
+		return ActionResult::DEALT_WITH;
+	}
+	for (int32_t x = 0; x < kDisplayWidth + kSideBarWidth; ++x) {
+		for (int32_t y = 0; y < kDisplayHeight; ++y) {
+			if ((x != kDisplayWidth || y != section_y) && matrixDriver.isPadPressed(x, y)) {
+				return ActionResult::DEALT_WITH;
+			}
+		}
+	}
+
+	// Not allowed if recording arrangement
+	if (playbackHandler.recording == RecordingMode::ARRANGEMENT) {
+		display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_RECORDING_TO_ARRANGEMENT));
+		return ActionResult::DEALT_WITH;
+	}
+
+	// Not allowed if moving section out of bounds (before first or after last section)
+	const int32_t old_section = sectionPressed;
+	const int32_t new_section = old_section - ((offset > 0) ? 1 : -1);
+	if (new_section < 0 || new_section >= kMaxNumSections) {
+		return ActionResult::DEALT_WITH;
+	}
+
+	// Keep the original placement until the held pad is released.
+	if (section_move_start_ < 0) {
+		section_move_start_ = old_section;
+	}
+	ConsequenceSectionReorder::swapSections(*currentSong, static_cast<uint8_t>(old_section),
+	                                        static_cast<uint8_t>(new_section));
+
+	// Continue editing the held section at its new position on subsequent encoder turns.
+	sectionPressed = new_section;
+
+	// Keep the section beneath the held pad, allowing blank rows until release.
+	currentSong->songGridScrollY += new_section - old_section;
+
+	// Moving counts as a hold, so the section won't be armed on release (green mode)
+	// The repeat count moves with the section, so its display does not need refreshing.
+	if (performActionOnSectionPadRelease) {
+		performActionOnSectionPadRelease = false;
+		uiTimerManager.unsetTimer(TimerName::UI_SPECIFIC);
+	}
+
+	// Scrolling shifts the clip rows as well as the section pads; refresh the pads only.
+	requestRendering(getRootUI(), 0xFFFFFFFF, 0xFFFFFFFF);
+	return ActionResult::DEALT_WITH;
+}
+
+void SessionView::gridFinishSectionMove(bool confirm) {
+	if (section_move_start_ < 0) {
+		return;
+	}
+	const auto start_section = static_cast<uint8_t>(section_move_start_);
+	section_move_start_ = -1;
+	if (start_section == sectionPressed) {
+		return; // Returning to the original placement creates no undo action.
+	}
+
+	if (confirm) {
+		void* memory = GeneralMemoryAllocator::get().allocLowSpeed(sizeof(ConsequenceSectionReorder));
+		if (memory != nullptr) {
+			Action* action = actionLogger.getNewAction(ActionType::SECTION_REORDER, ActionAddition::NOT_ALLOWED);
+			if (action != nullptr) {
+				gsl::owner<Consequence*> consequence =
+				    new (memory) ConsequenceSectionReorder(start_section, sectionPressed);
+				action->addConsequence(consequence);
+				return;
+			}
+			delugeDealloc(memory);
+		}
+		display->displayError(Error::INSUFFICIENT_RAM);
+	}
+
+	// Cancellation or allocation failure restores the unconfirmed placement.
+	ConsequenceSectionReorder::moveSection(*currentSong, sectionPressed, start_section);
+	currentSong->songGridScrollY += static_cast<int32_t>(start_section) - sectionPressed;
+	sectionPressed = start_section;
+	requestRendering(getRootUI(), 0xFFFFFFFF, 0xFFFFFFFF);
+}
+
 void SessionView::gridToggleClipPlay(Clip* clip, bool instant) {
 	session.toggleClipStatus(clip, nullptr, instant, kInternalButtonPressLatency);
 }
@@ -3953,6 +4128,12 @@ ActionResult SessionView::gridHandlePads(int32_t x, int32_t y, int32_t on) {
 
 	if (currentUIMode == UI_MODE_EXPLODE_ANIMATION || currentUIMode == UI_MODE_IMPLODE_ANIMATION
 	    || loadSongUI.isLoadingSong()) {
+		return ActionResult::DEALT_WITH;
+	}
+
+	// Temporary blank columns to the left of the first track are not clip slots.
+	if (on != 0 && x < kDisplayWidth && gridModeActive != SessionGridModeMacros
+	    && x + currentSong->songGridScrollX < 0) {
 		return ActionResult::DEALT_WITH;
 	}
 
@@ -4003,6 +4184,11 @@ ActionResult SessionView::gridHandlePads(int32_t x, int32_t y, int32_t on) {
 		}
 	}
 	else {
+		// Ignore presses on temporary blank rows so they cannot create clips or launch sections.
+		// Still handle releases, and leave macro pads independent of the section viewport.
+		if (on != 0 && gridModeActive != SessionGridModeMacros && gridSectionFromY(y) < 0) {
+			return ActionResult::DEALT_WITH;
+		}
 		gridActiveModeUsed = true;
 
 		Clip* clip = gridClipFromCoords(x, y);
@@ -4047,13 +4233,20 @@ ActionResult SessionView::gridHandlePadsEdit(int32_t x, int32_t y, int32_t on, C
 		}
 
 		// Immediate release of the pad arms the section, holding allows changing repeats
-		if (on) {
+		if (on != 0) {
+			if (isUIModeActive(UI_MODE_HOLDING_SECTION_PAD)) {
+				return ActionResult::DEALT_WITH;
+			}
 			enterUIMode(UI_MODE_HOLDING_SECTION_PAD);
 			sectionPressed = section;
 			beginEditingSectionRepeatsNum();
 		}
 		else {
-			if (isUIModeActive(UI_MODE_HOLDING_SECTION_PAD)) {
+			if (isUIModeActive(UI_MODE_HOLDING_SECTION_PAD) && section == sectionPressed) {
+				gridFinishSectionMove(true);
+				// Blue-mode release ends the temporary overscroll used to keep the section under the finger.
+				currentSong->songGridScrollY =
+				    std::clamp<int32_t>(currentSong->songGridScrollY, 0, kMaxNumSections - kGridHeight);
 				exitUIMode(UI_MODE_HOLDING_SECTION_PAD);
 				if (display->haveOLED()) {
 					deluge::hid::display::OLED::removePopup();
@@ -4082,12 +4275,11 @@ ActionResult SessionView::gridHandlePadsEdit(int32_t x, int32_t y, int32_t on, C
 
 			// Create new track on empty slots
 			if (clip == nullptr) {
-				uint32_t trackCount = gridTrackCount();
-				auto trackIndex = gridTrackIndexFromX(x, trackCount);
+				const int32_t track_count = gridTrackCount();
 
 				// Create clip if it does not exist
-				if ((x + currentSong->songGridScrollX) <= trackCount) {
-					Output* track = gridTrackFromX(x, trackCount);
+				if ((x + currentSong->songGridScrollX) <= track_count) {
+					Output* track = gridTrackFromX(x, track_count);
 					clip = gridCreateClip(gridSectionFromY(y), track, nullptr);
 					// Immediately start playing it for new tracks
 					if (clip != nullptr && track == nullptr) {
@@ -4222,7 +4414,10 @@ ActionResult SessionView::gridHandlePadsLaunch(int32_t x, int32_t y, int32_t on,
 			return ActionResult::DEALT_WITH;
 		}
 
-		if (on) {
+		if (on != 0) {
+			if (isUIModeActive(UI_MODE_HOLDING_SECTION_PAD)) {
+				return ActionResult::DEALT_WITH;
+			}
 			// Immediate launch if shift pressed
 			if (Buttons::isShiftButtonPressed()) {
 				gridStartSection(section, true);
@@ -4240,10 +4435,17 @@ ActionResult SessionView::gridHandlePadsLaunch(int32_t x, int32_t y, int32_t on,
 			}
 		}
 		else {
-			if (isUIModeActive(UI_MODE_HOLDING_SECTION_PAD)) {
+			if (isUIModeActive(UI_MODE_HOLDING_SECTION_PAD) && section == sectionPressed) {
+				gridFinishSectionMove(true);
 				// A short press (timer not yet fired) arms the section; a hold just edits repeats
 				if (performActionOnSectionPadRelease) {
 					session.armSection(sectionPressed, kInternalButtonPressLatency);
+				}
+				// A hold edits repeats or moves the section instead of launching it.
+				else {
+					// Green-mode release snaps any temporary overscroll back into the normal range.
+					currentSong->songGridScrollY =
+					    std::clamp<int32_t>(currentSong->songGridScrollY, 0, kMaxNumSections - kGridHeight);
 				}
 				exitUIMode(UI_MODE_HOLDING_SECTION_PAD);
 				if (display->haveOLED()) {
@@ -4268,7 +4470,7 @@ ActionResult SessionView::gridHandlePadsLaunch(int32_t x, int32_t y, int32_t on,
 			// holding one clip, then pressing a second empty clip
 			if ((gridFirstPressedX != -1 && gridFirstPressedY != -1)
 			    && (gridSecondPressedX == -1 || gridSecondPressedY == -1)) {
-				performActionOnPadRelease = false; // doing a copy paste, so don't launch clips
+				markClipPressAsHold(); // doing a copy paste, so don't launch clips
 				gridSecondPressedX = x;
 				gridSecondPressedY = y;
 				display->popupText("COPY CLIPS");
@@ -4389,15 +4591,13 @@ ActionResult SessionView::gridHandlePadsLaunchWithSelection(int32_t x, int32_t y
 			gridFirstPressedX = x;
 			gridFirstPressedY = y;
 
-			// Allow clip control (selection)
+			// The gold knobs control the clip while held, but it only becomes the selected clip once the press
+			// is a hold (see gridSelectPressedClipIfHeld). A short tap just mutes or unmutes it.
 			currentUIMode = UI_MODE_CLIP_PRESSED_IN_SONG_VIEW;
 			performActionOnPadRelease = true;
 			selectedClipTimePressed = AudioEngine::audioSampleTimer;
-			gridSelectClipForPulsing(*clip);
-			currentSong->setCurrentClip(clip);
+			gridClipSelectionPending = true;
 			view.displayOutputName(clip->output, true, clip);
-			// this needs to be called after the current clip is set in order to ensure that
-			// if midi follow feedback is enabled, it sends feedback for the right clip
 			view.setActiveModControllableTimelineCounter(clip);
 		}
 		// Special case, if there are already selected pads we allow immediate arming all others
@@ -4407,10 +4607,11 @@ ActionResult SessionView::gridHandlePadsLaunchWithSelection(int32_t x, int32_t y
 	}
 	else {
 		if (gridFirstPressedX == x && gridFirstPressedY == y) {
-			if (isUIModeActive(UI_MODE_CLIP_PRESSED_IN_SONG_VIEW) && performActionOnPadRelease
-			    && AudioEngine::audioSampleTimer - selectedClipTimePressed < kShortPressTime) {
-
+			if (isUIModeActive(UI_MODE_CLIP_PRESSED_IN_SONG_VIEW) && gridPressIsStillTap()) {
 				gridHandlePadsLaunchToggleArming(clip, false);
+			}
+			else {
+				gridSelectPressedClipIfHeld();
 			}
 
 			clipPressEnded();
@@ -4536,7 +4737,61 @@ char const* SessionView::getMacroKindString(SessionMacroKind kind) {
 	return macroKind;
 }
 
+ActionResult SessionView::gridMoveHeldTrack(int32_t offset) {
+	if (sdRoutineLock) {
+		return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+	}
+	// Do not reorder during a two-pad copy gesture.
+	if (!gridFirstPadActive() || !gridSecondPadInactive()) {
+		return ActionResult::DEALT_WITH;
+	}
+	Clip* clip = gridClipFromCoords(gridFirstPressedX, gridFirstPressedY);
+	if (clip == nullptr) {
+		return ActionResult::DEALT_WITH;
+	}
+	// Even a turn at the end of the track list consumes the short-press action.
+	performActionOnPadRelease = false;
+	Output* output = clip->output;
+	const int32_t count = gridTrackCount();
+	const int32_t old_index = gridTrackIndexFromTrack(output, count);
+	if (old_index < 0 || count == 0) {
+		return ActionResult::DEALT_WITH;
+	}
+	const auto new_index = std::clamp<int32_t>(old_index + offset, 0, count - 1);
+	if (new_index == old_index) {
+		return ActionResult::DEALT_WITH;
+	}
+	Output* neighbour = gridTrackFromIndex(new_index, count);
+	actionLogger.deleteAllLogs(); // As in arranger, output reordering is not undoable.
+
+	// Grid columns run opposite to the output list. Move past the target visible
+	// track, skipping outputs without an active clip, which have no grid column.
+	Output** link = &currentSong->firstOutput;
+	while (*link != output) {
+		link = &(*link)->next;
+	}
+	*link = output->next;
+	link = &currentSong->firstOutput;
+	while (*link != neighbour) {
+		link = &(*link)->next;
+	}
+	if (new_index < old_index) {
+		link = &neighbour->next;
+	}
+	output->next = *link;
+	*link = output;
+
+	// Keep the clip at the physical press coordinates for further turns and release.
+	currentSong->songGridScrollX += new_index - old_index;
+	requestRendering(getRootUI());
+	return ActionResult::DEALT_WITH;
+}
+
 ActionResult SessionView::gridHandleScroll(int32_t offsetX, int32_t offsetY) {
+	if (currentUIMode == UI_MODE_CLIP_PRESSED_IN_SONG_VIEW && offsetX != 0) {
+		return gridMoveHeldTrack(offsetX);
+	}
+
 	if (currentUIMode == UI_MODE_CLIP_PRESSED_IN_SONG_VIEW && offsetY != 0) {
 		auto track = gridTrackFromX(gridFirstPressedX, gridTrackCount());
 		if (track != nullptr) {
@@ -4634,6 +4889,9 @@ void SessionView::gridTransitionToSessionView() {
 }
 
 void SessionView::gridTransitionToViewForClip(Clip* clip) {
+	// The pad that entered the clip is no longer held as a selection: the save button would otherwise delete the clip
+	// being entered while the zoom plays, and the gold knobs would then turn the deleted clip
+	gridResetPresses();
 	currentUIMode = UI_MODE_EXPLODE_ANIMATION;
 
 	auto clipX = std::clamp<int32_t>(gridXFromTrack(gridTrackIndexFromTrack(getCurrentOutput(), gridTrackCount())), 0,
@@ -4728,14 +4986,14 @@ void SessionView::gridTransitionToViewForClip(Clip* clip) {
 	iterateAndCallSpecificDeviceHook(MIDICableUSBHosted::Hook::HOOK_ON_TRANSITION_TO_CLIP_VIEW);
 }
 
-const size_t SessionView::gridTrackCount() const {
-	size_t count = 0;
-	Output* currentTrack = currentSong->firstOutput;
-	while (currentTrack != nullptr) {
-		if (currentTrack->getActiveClip() != nullptr) {
+int32_t SessionView::gridTrackCount() {
+	int32_t count = 0;
+	Output* current_track = currentSong->firstOutput;
+	while (current_track != nullptr) {
+		if (current_track->getActiveClip() != nullptr) {
 			++count;
 		}
-		currentTrack = currentTrack->next;
+		current_track = current_track->next;
 	}
 
 	return count;
@@ -4753,90 +5011,101 @@ uint32_t SessionView::gridClipCountForTrack(Output* track) {
 	return count;
 }
 
-uint32_t SessionView::gridTrackIndexFromTrack(Output* track, uint32_t maxTrack) {
-	if (maxTrack <= 0) {
+int32_t SessionView::gridTrackIndexFromTrack(Output* track, int32_t max_track) {
+	if (max_track <= 0 || track == nullptr || track->getActiveClip() == nullptr) {
 		return -1;
 	}
 
-	uint32_t reverseOutputIndex = 0;
-	for (Output* ptrOutput = currentSong->firstOutput; ptrOutput; ptrOutput = ptrOutput->next) {
-		if (ptrOutput == track) {
-			return ((maxTrack - 1) - reverseOutputIndex);
+	int32_t reverse_output_index = 0;
+	for (Output* ptr_output = currentSong->firstOutput; ptr_output != nullptr; ptr_output = ptr_output->next) {
+		if (ptr_output == track) {
+			return ((max_track - 1) - reverse_output_index);
 		}
-		if (ptrOutput->getActiveClip() != nullptr) {
-			++reverseOutputIndex;
+		if (ptr_output->getActiveClip() != nullptr) {
+			++reverse_output_index;
 		}
 	}
 	return -1;
 }
 
-Output* SessionView::gridTrackFromIndex(uint32_t trackIndex, uint32_t maxTrack) {
-	uint32_t count = 0;
-	Output* currentTrack = currentSong->firstOutput;
-	while (currentTrack != nullptr) {
-		if (currentTrack->getActiveClip() != nullptr) {
-			if (((maxTrack - 1) - count) == trackIndex) {
-				return currentTrack;
+Output* SessionView::gridTrackFromIndex(int32_t track_index, int32_t max_track) {
+	if (track_index < 0 || track_index >= max_track) {
+		return nullptr;
+	}
+	int32_t count = 0;
+	Output* current_track = currentSong->firstOutput;
+	while (current_track != nullptr) {
+		if (current_track->getActiveClip() != nullptr) {
+			if (((max_track - 1) - count) == track_index) {
+				return current_track;
 			}
 
 			++count;
 		}
-		currentTrack = currentTrack->next;
+		current_track = current_track->next;
 	}
 
 	return nullptr;
 }
 
-int32_t SessionView::gridYFromSection(uint32_t section) {
-	int32_t result = (kGridHeight - 1) - section + currentSong->songGridScrollY;
-	if (result >= kGridHeight) {
+int32_t SessionView::gridYFromSection(int32_t section) {
+	if (section < 0 || section >= kMaxNumSections) {
+		return -1;
+	}
+	int32_t result = (static_cast<int32_t>(kGridHeight) - 1) - section + currentSong->songGridScrollY;
+	if (result < 0 || std::cmp_greater_equal(result, kGridHeight)) {
 		return -1;
 	}
 
 	return result;
 }
 
-int32_t SessionView::gridSectionFromY(uint32_t y) {
-	int32_t result = ((kGridHeight - 1) - y) + currentSong->songGridScrollY;
-	if (result >= kMaxNumSections) {
+int32_t SessionView::gridSectionFromY(int32_t y) {
+	// A held section can scroll past either end. Return the same invalid-section sentinel
+	// for blank rows above and below the grid so renderers and pad handlers can ignore them.
+	int32_t result = (static_cast<int32_t>(kGridHeight) - 1) - y + currentSong->songGridScrollY;
+	if (result < 0 || result >= kMaxNumSections) {
 		return -1;
 	}
 
 	return result;
 }
 
-int32_t SessionView::gridXFromTrack(uint32_t trackIndex) {
-	int32_t result = trackIndex - currentSong->songGridScrollX;
-	if (result >= kDisplayWidth) {
+int32_t SessionView::gridXFromTrack(int32_t track_index) {
+	if (track_index < 0) {
+		return -1;
+	}
+	int32_t result = track_index - currentSong->songGridScrollX;
+	if (result < 0 || result >= kDisplayWidth) {
 		return -1;
 	}
 
 	return result;
 }
 
-int32_t SessionView::gridTrackIndexFromX(uint32_t x, uint32_t maxTrack) {
-	if (maxTrack <= 0) {
-		return 0;
+int32_t SessionView::gridTrackIndexFromX(int32_t x, int32_t max_track) {
+	if (max_track <= 0) {
+		return -1;
 	}
 	int32_t result = x + currentSong->songGridScrollX;
-	if (result >= maxTrack) {
+	if (result < 0 || result >= max_track) {
 		return -1;
 	}
 
 	return result;
 }
 
-Output* SessionView::gridTrackFromX(uint32_t x, uint32_t maxTrack) {
-	auto trackIndex = gridTrackIndexFromX(x, maxTrack);
+Output* SessionView::gridTrackFromX(int32_t x, int32_t max_track) {
+	auto track_index = gridTrackIndexFromX(x, max_track);
 
-	if (trackIndex < 0) {
+	if (track_index < 0) {
 		return nullptr;
 	}
 
-	return gridTrackFromIndex(trackIndex, maxTrack);
+	return gridTrackFromIndex(track_index, max_track);
 }
 
-Clip* SessionView::gridClipFromCoords(uint32_t x, uint32_t y) {
+Clip* SessionView::gridClipFromCoords(int32_t x, int32_t y) {
 	auto maxTrack = gridTrackCount();
 	Output* track = gridTrackFromX(x, maxTrack);
 
@@ -4859,7 +5128,7 @@ Clip* SessionView::gridClipFromCoords(uint32_t x, uint32_t y) {
 	return nullptr;
 }
 
-int32_t SessionView::gridClipIndexFromCoords(uint32_t x, uint32_t y) {
+int32_t SessionView::gridClipIndexFromCoords(int32_t x, int32_t y) {
 	auto maxTrack = gridTrackCount();
 	Output* track = gridTrackFromX(x, maxTrack);
 
@@ -4886,17 +5155,18 @@ Output* SessionView::getOutputFromPad(int32_t x, int32_t y) {
 	if (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
 		return gridTrackFromX(x, gridTrackCount());
 	}
-	else {
-		return getClipOnScreen(y)->output;
-	}
-	return nullptr;
+
+	// row layout
+	Clip* clip = getClipOnScreen(y);
+	// ensure there's actually a clip on this row
+	return clip ? clip->output : nullptr;
 }
 
 Cartesian SessionView::gridXYFromClip(Clip& clip) {
 	Output& track = *clip.output;
-	size_t maxTrack = gridTrackCount();
-	int32_t trackIndex = gridTrackIndexFromTrack(&track, maxTrack);
-	return {gridXFromTrack(trackIndex), gridYFromSection(clip.section)};
+	const int32_t max_track = gridTrackCount();
+	const int32_t track_index = gridTrackIndexFromTrack(&track, max_track);
+	return {.x = gridXFromTrack(track_index), .y = gridYFromSection(clip.section)};
 }
 
 // stop pulsing selected clip
@@ -4951,6 +5221,9 @@ void SessionView::gridPulseSelectedClip() {
 		setupTimer.disable();
 		return;
 	}
+
+	// This tick also notices a green-mode press passing the hold time and selects its clip
+	gridSelectPressedClipIfHeld();
 
 	// is UI mode valid for pulsing?
 	if (!isUIModeWithinRange(pulseUIModes)) {
@@ -5021,6 +5294,8 @@ void SessionView::gridPulseSelectedClip() {
 	// update grid image with new colour for the pulsed clip pad
 	PadLEDs::set(pad, gridSelectedClipRenderedColour);
 
-	// action the colour change / render the pulse on the grid
-	PadLEDs::sendOutMainPadColours();
+	// action the colour change / render the pulse on the grid. Only this pad has changed, so only send its columns
+	PadLEDs::sendOutMainPadColoursForColumn(pad.x);
 }
+
+} // namespace deluge::gui

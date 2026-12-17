@@ -508,6 +508,15 @@ int32_t getExp(int32_t presetValue, int32_t adjustment) {
 	int32_t adjustedPresetValue =
 	    multiply_32x32_rshift32(presetValue, interpolateTable(adjustment & 67108863, 26, expTableSmall));
 
+	// increaseMagnitudeAndSaturate() only saturates correctly for shifts up to 20: beyond that its saturation (to 12
+	// bits at least) leaves too many bits for the shift, so the result wraps round - e.g. to a negative filter
+	// frequency, which then indexes before tanTable - and from 32 the shift is undefined. A large enough sum of patch
+	// cables gets here (magnitudeIncrease goes up to 33), so do those shifts in 64 bits and clamp.
+	if (magnitudeIncrease > 20) [[unlikely]] {
+		int64_t shifted = static_cast<int64_t>(adjustedPresetValue) << std::min<int32_t>(magnitudeIncrease, 32);
+		return static_cast<int32_t>(std::clamp<int64_t>(shifted, INT32_MIN, INT32_MAX));
+	}
+
 	return increaseMagnitudeAndSaturate(adjustedPresetValue, magnitudeIncrease);
 }
 
@@ -608,33 +617,6 @@ uint8_t hexToByte(char const* firstChar) {
 	}
 
 	return value;
-}
-
-// May give wrong result for -2147483648
-int32_t stringToInt(char const* __restrict__ string) {
-	uint32_t number = 0;
-	bool isNegative = (*string == '-');
-	if (isNegative) {
-		string++;
-	}
-
-	while (*string >= '0' && *string <= '9') {
-		number *= 10;
-		number += (*string - '0');
-		string++;
-	}
-
-	if (isNegative) {
-		if (number >= 2147483648) {
-			return -2147483648;
-		}
-		else {
-			return -(int32_t)number;
-		}
-	}
-	else {
-		return number;
-	}
 }
 
 int32_t stringToUIntOrError(char const* __restrict__ mem) {
@@ -815,15 +797,19 @@ LFOType stringToLFOType(char const* string) {
 
 char const* synthModeToString(SynthMode synthMode) {
 	switch (synthMode) {
+	case SynthMode::SUBTRACTIVE:
+		return "subtractive";
+
 	case SynthMode::FM:
 		return "fm";
 
 	case SynthMode::RINGMOD:
 		return "ringmod";
 
-	default:
-		return "subtractive";
+	case SynthMode::VIRTUAL_ANALOG:
+		return "va";
 	}
+	__builtin_unreachable();
 }
 
 SynthMode stringToSynthMode(char const* string) {
@@ -832,6 +818,9 @@ SynthMode stringToSynthMode(char const* string) {
 	}
 	else if (!strcmp(string, "ringmod")) {
 		return SynthMode::RINGMOD;
+	}
+	else if (!strcmp(string, "va")) {
+		return SynthMode::VIRTUAL_ANALOG;
 	}
 	else {
 		return SynthMode::SUBTRACTIVE;
@@ -893,10 +882,10 @@ char const* fxTypeToString(ModFXType fxType) {
 	case ModFXType::CHORUS:
 		return "chorus";
 
-	case ModFXType::CHORUS_STEREO:
-		return "StereoChorus";
 	case ModFXType::GRAIN:
 		return "grainFX";
+	case ModFXType::TRIO:
+		return "trio";
 
 	case ModFXType::PHASER:
 		return "phaser";
@@ -920,10 +909,13 @@ ModFXType stringToFXType(char const* string) {
 		return ModFXType::CHORUS;
 	}
 	else if (!strcmp(string, "StereoChorus")) {
-		return ModFXType::CHORUS_STEREO;
+		return ModFXType::CHORUS; // Stereo chorus was removed as it was identical to chorus
 	}
 	else if (!strcmp(string, "grainFX")) {
 		return ModFXType::GRAIN;
+	}
+	else if (!strcmp(string, "trio")) {
+		return ModFXType::TRIO;
 	}
 	else if (!strcmp(string, "phaser")) {
 		return ModFXType::PHASER;
@@ -1212,6 +1204,9 @@ char const* inputChannelToString(AudioInputChannel inputChannel) {
 	case AudioInputChannel::USB:
 		return "usb";
 
+	case AudioInputChannel::USB_2:
+		return "usb2";
+
 	case AudioInputChannel::MIX:
 		return "mix";
 
@@ -1241,6 +1236,9 @@ AudioInputChannel stringToInputChannel(char const* string) {
 	}
 	else if (!strcmp(string, "usb")) {
 		return AudioInputChannel::USB;
+	}
+	else if (!strcmp(string, "usb2")) {
+		return AudioInputChannel::USB_2;
 	}
 	else if (!strcmp(string, "mix")) {
 		return AudioInputChannel::MIX;
@@ -1341,7 +1339,9 @@ bool isAudioFilename(char const* filename) {
 		return false;
 	}
 	auto* dotPos = strrchr(filename, '.');
-	return (!strcasecmp(dotPos, ".WAV") || !strcasecmp(dotPos, ".AIF") || !strcasecmp(dotPos, ".AIFF"));
+	return (
+	    dotPos != nullptr
+	    && (strcasecmp(dotPos, ".WAV") == 0 || strcasecmp(dotPos, ".AIF") == 0 || strcasecmp(dotPos, ".AIFF") == 0));
 }
 
 bool isAiffFilename(char const* filename) {
@@ -1592,12 +1592,17 @@ int32_t howMuchMoreMagnitude(uint32_t to, uint32_t from) {
 	return getMagnitudeOld(to) - getMagnitudeOld(from);
 }
 
-void noteCodeToString(int32_t noteCode, char* buffer, int32_t* getLengthWithoutDot, bool appendOctaveNo) {
+void noteCodeToString(int32_t noteCode, char* buffer, int32_t* getLengthWithoutDot, bool appendOctaveNo,
+                      bool useSharps) {
 	char* thisChar = buffer;
-	int32_t octave = (noteCode) / 12 - 2;
-	int32_t noteCodeWithinOctave = (uint16_t)(noteCode + 120) % (uint8_t)12;
-
-	bool useSharps = FlashStorage::defaultUseSharps;
+	// Floor division / positive modulo so negative note codes (e.g. from transposing below C-2) land in the right
+	// octave rather than truncating toward zero
+	int32_t noteCodeWithinOctave = noteCode % 12;
+	int32_t octave = noteCode / 12 - 2;
+	if (noteCodeWithinOctave < 0) {
+		noteCodeWithinOctave += 12;
+		octave--;
+	}
 
 	*thisChar =
 	    useSharps ? noteCodeToNoteLetter[noteCodeWithinOctave] : noteCodeToNoteLetterFlats[noteCodeWithinOctave];
@@ -1847,8 +1852,8 @@ bool doesFilenameFitPrefixFormat(char const* fileName, char const* filePrefix, i
 		return false;
 	}
 
-	int32_t dotPos = (uint32_t)dotAddress - (uint32_t)fileName;
-	if (dotPos < prefixLength + 3) {
+	auto dot_pos = static_cast<int32_t>(dotAddress - fileName);
+	if (dot_pos < prefixLength + 3) {
 		return false;
 	}
 
@@ -1912,7 +1917,6 @@ Error fatfsErrorToDelugeError(FatFS::Error result) {
 	}
 }
 
-char miscStringBuffer[kFilenameBufferSize] __attribute__((aligned(CACHE_LINE_SIZE)));
 char shortStringBuffer[kShortStringBufferSize] __attribute__((aligned(CACHE_LINE_SIZE)));
 
 float sigmoidLikeCurve(const float x, const float xMax, const float softening) {

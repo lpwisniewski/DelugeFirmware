@@ -181,6 +181,10 @@ void RuntimeFeatureSettings::init() {
 	                  STRING_FOR_COMMUNITY_FEATURE_GRID_VIEW_LOOP_PADS, "enableGridViewLoopPads",
 	                  RuntimeFeatureStateToggle::Off);
 
+	// EnableLoopSong
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::EnableLoopSong], STRING_FOR_COMMUNITY_FEATURE_LOOP_SONG,
+	                  "enableLoopSong", RuntimeFeatureStateToggle::Off);
+
 	// AlternativeTapTempoBehaviour
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::AlternativeTapTempoBehaviour],
 	                  STRING_FOR_COMMUNITY_FEATURE_ALTERNATIVE_TAP_TEMPO_BEHAVIOUR, "alternativeTapTempoBehaviour",
@@ -204,6 +208,10 @@ void RuntimeFeatureSettings::init() {
 	// Rounded Corners
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::RoundedCorners], STRING_FOR_COMMUNITY_FEATURE_ROUNDED_CORNERS,
 	                  "roundedCorners", RuntimeFeatureStateToggle::On);
+
+	// Arp Freeze
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::ArpFreeze], STRING_FOR_COMMUNITY_FEATURE_ARP_FREEZE,
+	                  "arpFreeze", RuntimeFeatureStateToggle::On);
 
 	// Shortcut Overlay
 	auto& overlay = settings[RuntimeFeatureSettingType::ShortcutOverlay];

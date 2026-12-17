@@ -24,6 +24,7 @@
 #include "playback/playback_handler.h"
 #include "processing/sound/sound.h"
 #include "processing/sound/sound_drum.h"
+#include "processing/sound/synth_mode_traits.h"
 
 using namespace deluge::modulation::params;
 
@@ -214,7 +215,7 @@ bool ModelStackWithSoundFlags::checkSourceEverActive(int32_t s) {
 		if (flagValue) { // Does an &&
 			Sound* sound = (Sound*)modControllable;
 			flagValue =
-			    sound->synthMode == SynthMode::FM
+			    !synth_mode::mayHaveResourceOscillators(sound->synthMode)
 			    || (sound->sources[s].oscType != OscType::SAMPLE && sound->sources[s].oscType != OscType::WAVETABLE)
 			    || sound->sources[s].hasAtLeastOneAudioFileLoaded();
 		}
@@ -253,7 +254,8 @@ ModelStackWithAutoParam* ModelStackWithThreeMainThings::getPatchedAutoParamFromI
 	return modelStackWithParam;
 }
 
-ModelStackWithAutoParam* ModelStackWithThreeMainThings::getPatchCableAutoParamFromId(int32_t newParamId) {
+ModelStackWithAutoParam* ModelStackWithThreeMainThings::getPatchCableAutoParamFromId(int32_t newParamId,
+                                                                                     bool allowCreation) {
 	ModelStackWithAutoParam* modelStackWithParam = nullptr;
 	if (paramManager && paramManager->containsAnyParamCollectionsIncludingExpression()) {
 		ParamCollectionSummary* summary = paramManager->getPatchCableSetSummary();
@@ -261,7 +263,7 @@ ModelStackWithAutoParam* ModelStackWithThreeMainThings::getPatchCableAutoParamFr
 		ModelStackWithParamId* modelStackWithParamId =
 		    addParamCollectionAndId(summary->paramCollection, summary, newParamId);
 
-		modelStackWithParam = summary->paramCollection->getAutoParamFromId(modelStackWithParamId, true);
+		modelStackWithParam = summary->paramCollection->getAutoParamFromId(modelStackWithParamId, allowCreation);
 	}
 	return modelStackWithParam;
 }

@@ -22,6 +22,7 @@
 #include "gui/ui/ui.h"
 #include "hid/button.h"
 #include "modulation/arpeggiator.h"
+#include <string>
 
 #define SHORTCUTS_VERSION_1 0
 #define SHORTCUTS_VERSION_3 1
@@ -51,6 +52,8 @@ class Submenu;
 class HorizontalMenu;
 enum class RangeEdit : uint8_t;
 } // namespace deluge::gui::menu_item
+
+namespace deluge::gui {
 
 class SoundEditor final : public UI {
 public:
@@ -122,7 +125,10 @@ public:
 
 	uint8_t shortcutsVersion;
 
-	MenuItem* menuItemNavigationRecord[16];
+	static constexpr int32_t kNavigationRecordSize = 16;
+	MenuItem* menuItemNavigationRecord[kNavigationRecordSize];
+	// Puts newItem one level below the menu at depth `parentDepth` and makes it the current level.
+	void pushNavigationRecord(int32_t parentDepth, MenuItem* newItem);
 
 	bool shouldGoUpOneLevelOnBegin;
 	bool secondLayerShortcutsToggled;
@@ -132,14 +138,21 @@ public:
 	bool pitchBendReceived(MIDICable& cable, uint8_t channel, uint8_t data1, uint8_t data2);
 	void selectEncoderAction(int8_t offset) override;
 	bool canSeeViewUnderneath() override { return true; }
-	bool setup(Clip* clip = nullptr, const MenuItem* item = nullptr, int32_t sourceIndex = 0);
+	/// What a kit's menu edits: the kit's global stuff, or its selected drum
+	enum class KitTarget {
+		/// AFFECT ENTIRE decides, as it is now - unless the sound editor is open, when it keeps what it edits
+		FROM_AFFECT_ENTIRE,
+		KIT,
+		DRUM,
+	};
+	bool setup(Clip* clip = nullptr, const MenuItem* item = nullptr, int32_t sourceIndex = 0,
+	           KitTarget kitTarget = KitTarget::FROM_AFFECT_ENTIRE);
 	void enterOrUpdateSoundEditor(bool on);
 	void blinkShortcut();
 	ActionResult potentialShortcutPadAction(int32_t x, int32_t y, bool on);
 	bool editingReverbSidechain();
 	MenuItem* getCurrentMenuItem();
 	bool inSettingsMenu();
-	bool setupKitGlobalFXMenu;
 	ActionResult exitUI() override { return exitCompletely(); };
 	ActionResult exitCompletely();
 	void goUpOneLevel();
@@ -157,6 +170,18 @@ public:
 	bool isUntransposedNoteWithinRange(int32_t noteCode);
 	void setCurrentMultiRange(int32_t i);
 	void possibleChangeToCurrentRangeDisplay();
+	/// The keyboard zone the menus are currently working on for the given source: the zone the editor
+	/// holds, or the only zone of a single-zone source. -1 if there isn't one.
+	int32_t getCurrentZoneIndex(int32_t sourceId);
+	/// Appends the current keyboard zone to `out` as " C3-F#4" (or " -C4" / " C#4-" for the bottom
+	/// and top zones), so a menu title can say which zone its edits apply to. Does nothing unless the
+	/// given source has more than one zone, so single-zone sources keep their plain titles.
+	void appendCurrentZoneDescription(std::string& out, int32_t sourceId);
+	/// True while the note-range picker is the screen we're on. A menu item's
+	/// checkPermissionToBeginSession() runs before the new screen is pushed, so an item that asks for
+	/// the picker can use this to tell "the user just picked a zone for me" from "the user is opening
+	/// me afresh and needs the picker".
+	bool inNoteRangePicker();
 	MenuPermission checkPermissionToBeginSessionForRangeSpecificParam(Sound* sound, int32_t whichThing,
 	                                                                  ::MultiRange** previouslySelectedRange);
 	void setupExclusiveShortcutBlink(int32_t x, int32_t y);
@@ -186,6 +211,13 @@ public:
 	getCurrentHorizontalMenusChain(bool checkNavigationDepth = true);
 
 private:
+	/// Whether the open menu edits a kit's global stuff rather than its selected drum. Only setup() decides it,
+	/// so the menu shown and what it edits always agree
+	bool setupKitGlobalFXMenu;
+	/// Whether a kit's menu would edit the kit's global stuff: what the open menu edits, or, with the sound editor
+	/// closed, what AFFECT ENTIRE says
+	bool wouldEditKitAffectEntire();
+
 	/// Setup shortcut blinking by finding the given menu item in the provided item map
 	void setupShortcutsBlinkFromTable(MenuItem const* currentItem,
 	                                  MenuItem const* const items[kDisplayWidth][kDisplayHeight]);
@@ -204,3 +236,8 @@ private:
 };
 
 extern SoundEditor soundEditor;
+
+} // namespace deluge::gui
+
+using deluge::gui::SoundEditor;
+using deluge::gui::soundEditor;

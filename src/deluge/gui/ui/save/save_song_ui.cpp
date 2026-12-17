@@ -43,7 +43,9 @@ using namespace gui;
 
 extern uint8_t currentlyAccessingCard;
 
-PLACE_SDRAM_BSS SaveSongUI saveSongUI{};
+namespace deluge::gui {
+
+SaveSongUI saveSongUI{};
 
 SaveSongUI::SaveSongUI() {
 	filePrefix = "SONG";
@@ -410,11 +412,21 @@ gotError:
 		return true;
 	};
 
+	// saveAudioFile() can rename a recording's filePath (collect media appends a random suffix). audioFiles is sorted
+	// and searched by a separate copy of that name, so re-key renamed files after the loop - doing it inside would
+	// reorder the array under the index. Until then, a renamed file can't be found by name, including by
+	// AudioFile::steal(), which would then free it while leaving it in audioFiles.
+	bool savedAllAudioFiles = true;
 	for (int32_t i = 0; i < audioFileManager.audioFiles.getNumElements(); i++) {
 		AudioFile* audioFile = (AudioFile*)audioFileManager.audioFiles.getElement(i);
 		if (!saveAudioFile(audioFile)) {
-			return false;
+			savedAllAudioFiles = false;
+			break;
 		}
+	}
+	audioFileManager.audioFiles.renameChangedMembers();
+	if (!savedAllAudioFiles) {
+		return false;
 	}
 
 	String filePathDuringWrite;
@@ -479,6 +491,11 @@ gotError:
 	    filePathDuringWrite.get(),
 	    writeJsonFlag ? "{\"song\": {\n" : "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<song\n", "\n</song>\n");
 	if (error != Error::NONE) {
+		// A write which couldn't be done fully, e.g. for lack of memory, leaves a closed, incomplete file: remove it,
+		// so neither it nor a temporary file stays. Other errors may leave the file open.
+		if (error == Error::INSUFFICIENT_RAM) {
+			f_unlink(filePathDuringWrite.get());
+		}
 		goto gotError;
 	}
 
@@ -517,3 +534,5 @@ cardError:
 	close();
 	return true;
 }
+
+} // namespace deluge::gui

@@ -21,9 +21,11 @@
 #include "gui/colour/colour.h"
 #include "gui/l10n/l10n.h"
 #include "gui/ui/keyboard/keyboard_screen.h"
+#include "gui/ui/menus.h"
 #include "gui/ui/sound_editor.h"
 #include "gui/ui_timer_manager.h"
 #include "gui/views/instrument_clip_view.h"
+#include "gui/views/view.h"
 #include "gui/waveform/waveform_basic_navigator.h"
 #include "gui/waveform/waveform_renderer.h"
 #include "hid/buttons.h"
@@ -33,8 +35,12 @@
 #include "hid/matrix/matrix_driver.h"
 #include "model/clip/audio_clip.h"
 #include "model/clip/clip.h"
+#include "model/clip/instrument_clip.h"
+#include "model/drum/drum.h"
 #include "model/instrument/instrument.h"
+#include "model/instrument/kit.h"
 #include "model/model_stack.h"
+#include "model/note/note_row.h"
 #include "model/sample/sample.h"
 #include "model/song/song.h"
 #include "model/voice/voice.h"
@@ -49,9 +55,11 @@
 
 using namespace deluge::gui;
 
+namespace deluge::gui {
+
 const uint8_t zeroes[] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-PLACE_SDRAM_BSS SampleMarkerEditor sampleMarkerEditor{};
+SampleMarkerEditor sampleMarkerEditor{};
 
 MultisampleRange& getCurrentMultisampleRange() {
 	return *static_cast<MultisampleRange*>(soundEditor.currentMultiRange);
@@ -63,7 +71,20 @@ SampleHolder& getCurrentSampleHolder() {
 		return current->sampleHolder;
 	}
 
-	return getCurrentMultisampleRange().sampleHolder;
+	MultisampleRange& range = getCurrentMultisampleRange();
+	if (sampleMarkerEditor.targetRoundRobinSlot > 0) {
+		SampleHolderForVoice* holder = range.getVariantHolder(sampleMarkerEditor.targetRoundRobinSlot);
+		if (holder != nullptr) {
+			return *holder;
+		}
+	}
+	return range.sampleHolder;
+}
+
+// The selected slot's holder (slot 1 = the zone's own), for the loop fields that only a sample-for-voice
+// holder has. Not for audio clips, which have no loop markers here.
+SampleHolderForVoice& getCurrentVoiceSampleHolder() {
+	return static_cast<SampleHolderForVoice&>(getCurrentSampleHolder());
 }
 
 SampleControls* getCurrentSampleControls() {
@@ -75,7 +96,8 @@ SampleControls* getCurrentSampleControls() {
 }
 
 bool isLoopLocked() {
-	return getCurrentClip()->type != ClipType::AUDIO && getCurrentMultisampleRange().sampleHolder.loopLocked;
+	return getCurrentClip()->type != ClipType::AUDIO
+	       && static_cast<SampleHolderForVoice&>(getCurrentSampleHolder()).loopLocked;
 }
 
 MarkerType SampleMarkerEditor::reverseRemap(MarkerType type) const {
@@ -166,8 +188,7 @@ void SampleMarkerEditor::writeValue(uint32_t value, MarkerType markerTypeNow) {
 		getCurrentSampleHolder().startPos = value;
 	}
 	else if (markerTypeNow == MarkerType::LOOP_START) {
-		auto& multiSampleRange = getCurrentMultisampleRange();
-		auto& sampleHolder = multiSampleRange.sampleHolder;
+		auto& sampleHolder = static_cast<SampleHolderForVoice&>(getCurrentSampleHolder());
 		if (sampleHolder.loopLocked) {
 			uint32_t intendedLoopEndPos = value + static_cast<uint32_t>(sampleHolder.loopLength());
 			if (uint64_t{intendedLoopEndPos} <= sampleHolder.endPos) {
@@ -180,8 +201,7 @@ void SampleMarkerEditor::writeValue(uint32_t value, MarkerType markerTypeNow) {
 		}
 	}
 	else if (markerTypeNow == MarkerType::LOOP_END) {
-		auto& multiSampleRange = getCurrentMultisampleRange();
-		auto& sampleHolder = multiSampleRange.sampleHolder;
+		auto& sampleHolder = static_cast<SampleHolderForVoice&>(getCurrentSampleHolder());
 		if (sampleHolder.loopLocked) {
 			int32_t intendedLoopStartPos = static_cast<int32_t>(value) - sampleHolder.loopLength();
 			// pos == 0 would disable the loop, so the smallest legal start position is sample 1
@@ -240,13 +260,13 @@ void SampleMarkerEditor::getColsOnScreen(MarkerColumn* cols) {
 	    getStartColOnScreen(cols[util::to_underlying(MarkerType::START)].pos);
 
 	if (getCurrentClip()->type != ClipType::AUDIO) {
-		cols[util::to_underlying(MarkerType::LOOP_START)].pos = getCurrentMultisampleRange().sampleHolder.loopStartPos;
+		cols[util::to_underlying(MarkerType::LOOP_START)].pos = getCurrentVoiceSampleHolder().loopStartPos;
 		cols[util::to_underlying(MarkerType::LOOP_START)].colOnScreen =
 		    cols[util::to_underlying(MarkerType::LOOP_START)].pos
 		        ? getStartColOnScreen(cols[util::to_underlying(MarkerType::LOOP_START)].pos)
 		        : kInvalidColumn;
 
-		cols[util::to_underlying(MarkerType::LOOP_END)].pos = getCurrentMultisampleRange().sampleHolder.loopEndPos;
+		cols[util::to_underlying(MarkerType::LOOP_END)].pos = getCurrentVoiceSampleHolder().loopEndPos;
 		cols[util::to_underlying(MarkerType::LOOP_END)].colOnScreen =
 		    cols[util::to_underlying(MarkerType::LOOP_END)].pos
 		        ? getEndColOnScreen(cols[util::to_underlying(MarkerType::LOOP_END)].pos)
@@ -342,6 +362,79 @@ void SampleMarkerEditor::selectEncoderAction(int8_t offset) {
 	}
 }
 
+namespace {
+
+/// Holding a single kit row's audition pad and pressing a waveform shortcut re-opens this editor for that row's
+/// drum, in place, without the exit / re-enter transition. Holding the row already being edited keeps the normal
+/// press behaviour (grabbing a marker while listening). Holding more than one row ignores the press.
+ActionResult potentialSwapToAuditionedDrum(int32_t x, int32_t y) {
+	if (x >= kDisplayWidth || getRootUI() != &instrumentClipView || !isUIModeActiveExclusively(UI_MODE_AUDITIONING)) {
+		return ActionResult::NOT_DEALT_WITH;
+	}
+
+	const MenuItem* shortcut = paramShortcutsForSounds[x][y];
+	if (shortcut != &sample0StartMenu && shortcut != &sample1StartMenu) {
+		return ActionResult::NOT_DEALT_WITH;
+	}
+
+	Clip* clip = getCurrentClip();
+	if (clip->type != ClipType::INSTRUMENT || clip->output->type != OutputType::KIT) {
+		return ActionResult::NOT_DEALT_WITH;
+	}
+
+	// Find the single held audition pad. None held means auditioning came from elsewhere (e.g. MIDI), so leave
+	// the press alone
+	int32_t num_held = 0;
+	int32_t held_y_display = 0;
+	for (int32_t y_display = 0; y_display < kDisplayHeight; y_display++) {
+		if (instrumentClipView.auditionPadIsPressed[y_display] != 0) {
+			num_held++;
+			held_y_display = y_display;
+		}
+	}
+	if (num_held == 0) {
+		return ActionResult::NOT_DEALT_WITH;
+	}
+	if (num_held > 1) {
+		return ActionResult::DEALT_WITH;
+	}
+
+	auto* instrument_clip = static_cast<InstrumentClip*>(clip);
+	auto* kit = static_cast<Kit*>(clip->output);
+	NoteRow* note_row = instrument_clip->getNoteRowOnScreen(held_y_display, currentSong);
+	Drum* new_drum = note_row != nullptr ? note_row->drum : nullptr;
+
+	if (new_drum == nullptr || new_drum == kit->selectedDrum) {
+		return ActionResult::NOT_DEALT_WITH;
+	}
+	if (new_drum->type != DrumType::SOUND) {
+		display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_PARAMETER_NOT_APPLICABLE));
+		return ActionResult::DEALT_WITH;
+	}
+
+	// setup() reads the drum to edit from the kit's selection. InstrumentClipView::setSelectedDrum() won't change
+	// it while this UI is open, so change it here, and put it back if the new drum can't show this waveform (no
+	// sample loaded, not in sample mode...). setup() shows the popup and leaves the editor as it was in that case
+	Drum* old_drum = kit->selectedDrum;
+	kit->selectedDrum = new_drum;
+
+	if (!soundEditor.setup(clip, shortcut, x & 1)) {
+		kit->selectedDrum = old_drum;
+		return ActionResult::DEALT_WITH;
+	}
+
+	// Mirror what selecting the row in the clip view does: point the gold knobs at the new drum
+	if (!instrument_clip->affectEntire) {
+		view.setActiveModControllableTimelineCounter(clip);
+	}
+
+	// Already in this editor, so this swaps it in place with no transition
+	soundEditor.enterOrUpdateSoundEditor(true);
+	return ActionResult::DEALT_WITH;
+}
+
+} // namespace
+
 ActionResult SampleMarkerEditor::padAction(int32_t x, int32_t y, int32_t on) {
 
 	if (sdRoutineLock) {
@@ -352,6 +445,12 @@ ActionResult SampleMarkerEditor::padAction(int32_t x, int32_t y, int32_t on) {
 		ActionResult soundEditorResult = soundEditor.potentialShortcutPadAction(x, y, on);
 		if (soundEditorResult != ActionResult::NOT_DEALT_WITH) {
 			return soundEditorResult;
+		}
+	}
+	else {
+		ActionResult swap_result = on != 0 ? potentialSwapToAuditionedDrum(x, y) : ActionResult::NOT_DEALT_WITH;
+		if (swap_result != ActionResult::NOT_DEALT_WITH) {
+			return swap_result;
 		}
 	}
 
@@ -435,7 +534,7 @@ ActionResult SampleMarkerEditor::padAction(int32_t x, int32_t y, int32_t on) {
 						if (cols[util::to_underlying(MarkerType::START)].colOnScreen >= x) {
 							return ActionResult::DEALT_WITH;
 						}
-						if (getCurrentMultisampleRange().sampleHolder.loopEndPos
+						if (getCurrentVoiceSampleHolder().loopEndPos
 						    && cols[util::to_underlying(MarkerType::LOOP_END)].colOnScreen <= x) {
 							return ActionResult::DEALT_WITH;
 						}
@@ -485,7 +584,7 @@ ensureNotPastSampleLength:
 					}
 					else if (markerHeld == MarkerType::LOOP_START && markerPressed == MarkerType::LOOP_END) {
 						// Toggle loop lock
-						if (getCurrentMultisampleRange().sampleHolder.loopLocked) {
+						if (static_cast<SampleHolderForVoice&>(getCurrentSampleHolder()).loopLocked) {
 							this->loopUnlock();
 						}
 						else {
@@ -526,6 +625,13 @@ exitAfterRemovingLoopMarker:
 						else {
 							return ActionResult::DEALT_WITH;
 						}
+					}
+
+					// Only the START and END cases above set value. If no marker is at the held column any more,
+					// there's nothing to write.
+					if (markerHeld != MarkerType::START && markerHeld != MarkerType::END) {
+						currentUIMode = UI_MODE_NONE;
+						goto doRender;
 					}
 
 					currentUIMode = UI_MODE_NONE;
@@ -689,6 +795,7 @@ ActionResult SampleMarkerEditor::buttonAction(deluge::hid::Button b, bool on, bo
 }
 
 ActionResult SampleMarkerEditor::exitUI() {
+	targetRoundRobinSlot = 0;
 	display->setNextTransitionDirection(-1);
 	close();
 	return ActionResult::ACTIONED_AND_CAUSED_CHANGE;
@@ -698,7 +805,7 @@ static const uint32_t zoomUIModes[] = {UI_MODE_HOLDING_HORIZONTAL_ENCODER_BUTTON
 
 ActionResult SampleMarkerEditor::horizontalEncoderAction(int32_t offset) {
 	if (isLoopLocked() && Buttons::isShiftButtonPressed()) {
-		auto& sampleHolder = getCurrentMultisampleRange().sampleHolder;
+		auto& sampleHolder = getCurrentVoiceSampleHolder();
 
 		uint32_t proposedEnd = sampleHolder.loopEndPos;
 
@@ -802,7 +909,10 @@ ActionResult SampleMarkerEditor::timerCallback() {
 	}
 
 	int32_t x = cols[util::to_underlying(markerType)].colOnScreen;
-	if (0 <= x && x < kDisplayWidth) {
+	// The selected marker can be off screen while the locked loop marker is visible, so every write to column x must
+	// check this.
+	bool primaryVisible = (0 <= x && x < kDisplayWidth);
+	if (primaryVisible) {
 		anyMarkerVisible = true;
 	}
 
@@ -818,57 +928,56 @@ ActionResult SampleMarkerEditor::timerCallback() {
 	switch (blinkPhase) {
 		// Flash a full column of color for the primary selection
 	case 1:
-		for (auto& col : PadLEDs::image) {
-			col[x] = colours::black;
-		}
+		if (primaryVisible) {
+			for (auto& col : PadLEDs::image) {
+				col[x] = colours::black;
+			}
 
-		waveformRenderer.renderOneCol(waveformBasicNavigator.sample, x, PadLEDs::image,
-		                              &waveformBasicNavigator.renderData);
-		renderMarkerInCol(x, PadLEDs::image, markerType, 0, kDisplayHeight, false);
-		PadLEDs::sortLedsForCol(x);
+			waveformRenderer.renderOneCol(waveformBasicNavigator.sample, x, PadLEDs::image,
+			                              &waveformBasicNavigator.renderData);
+			renderMarkerInCol(x, PadLEDs::image, markerType, 0, kDisplayHeight, false);
+			PadLEDs::sortLedsForCol(x);
+		}
 		break;
 	case 3:
 		// 3 case: supress the primary and locked markers
 		supressMask |= 1 << (util::to_underlying(markerType));
-		supressMask |= 1 << (util::to_underlying(otherMarker));
+		if (otherMarker != MarkerType::NONE) {
+			supressMask |= 1 << (util::to_underlying(otherMarker));
+		}
 		[[fallthrough]];
 	case 0:
 		// 0 or 2: render normally
 		[[fallthrough]];
-	case 2:
+	case 2: {
+		// Clear and re-render the primary column and, if it's elsewhere, the locked marker's column (only the
+		// visible ones). Each marker is rendered solid in its own column, the rest of the column flashes.
+		int32_t colsToRender[2];
+		int32_t numColsToRender = 0;
+		if (primaryVisible) {
+			colsToRender[numColsToRender++] = x;
+		}
 		if (otherMarker != MarkerType::NONE && otherMarkerX != x) {
-			// Need to clear both columns
-			for (auto& col : PadLEDs::image) {
-				col[x] = colours::black;
-				col[otherMarkerX] = colours::black;
-			}
-
-			waveformRenderer.renderOneCol(waveformBasicNavigator.sample, x, PadLEDs::image,
-			                              &waveformBasicNavigator.renderData);
-			waveformRenderer.renderOneCol(waveformBasicNavigator.sample, otherMarkerX, PadLEDs::image,
-			                              &waveformBasicNavigator.renderData);
-
-			renderColumn(x, PadLEDs::image, cols, supressMask);
-			renderColumn(otherMarkerX, PadLEDs::image, cols, supressMask);
-
-			PadLEDs::sortLedsForCol(x);
-			PadLEDs::sortLedsForCol(otherMarkerX);
-		}
-		else {
-			// Only 1 marker to render or both markers are on the same column, only clear and re-render once
-			for (auto& col : PadLEDs::image) {
-				col[x] = colours::black;
-			}
-
-			waveformRenderer.renderOneCol(waveformBasicNavigator.sample, x, PadLEDs::image,
-			                              &waveformBasicNavigator.renderData);
-
-			// render the selected marker solid, and flash the rest of the column with the color for the other marker
-			renderColumn(x, PadLEDs::image, cols, supressMask);
-			PadLEDs::sortLedsForCol(x);
+			colsToRender[numColsToRender++] = otherMarkerX;
 		}
 
+		for (auto& col : PadLEDs::image) {
+			for (int32_t i = 0; i < numColsToRender; i++) {
+				col[colsToRender[i]] = colours::black;
+			}
+		}
+		for (int32_t i = 0; i < numColsToRender; i++) {
+			waveformRenderer.renderOneCol(waveformBasicNavigator.sample, colsToRender[i], PadLEDs::image,
+			                              &waveformBasicNavigator.renderData);
+		}
+		for (int32_t i = 0; i < numColsToRender; i++) {
+			renderColumn(colsToRender[i], PadLEDs::image, cols, supressMask);
+		}
+		for (int32_t i = 0; i < numColsToRender; i++) {
+			PadLEDs::sortLedsForCol(colsToRender[i]);
+		}
 		break;
+	}
 	default:
 		__builtin_unreachable();
 	}
@@ -1014,9 +1123,8 @@ void SampleMarkerEditor::graphicsRoutine() {
 		if (soundEditor.currentSound->hasActiveVoices()) {
 			auto valid_voices_view =
 			    soundEditor.currentSound->voices() | std::views::filter([](const Sound::ActiveVoice& voice) {
-				    // Ensure correct MultisampleRange.
-				    return voice->guides[soundEditor.currentSourceIndex].audioFileHolder
-				           == soundEditor.currentMultiRange->getAudioFileHolder();
+				    // Only voices playing the slot being edited.
+				    return voice->guides[soundEditor.currentSourceIndex].audioFileHolder == &getCurrentSampleHolder();
 			    });
 
 			if (!valid_voices_view.empty()) {
@@ -1038,19 +1146,29 @@ void SampleMarkerEditor::graphicsRoutine() {
 		guide = &getCurrentAudioClip()->guide;
 	}
 
+	// The pad column a sample position falls in, or 255 if it's off screen
+	auto getTickSquare = [](int32_t samplePos) -> int32_t {
+		if (samplePos < waveformBasicNavigator.xScroll) {
+			return 255;
+		}
+		int32_t tickSquare = (samplePos - waveformBasicNavigator.xScroll) / waveformBasicNavigator.xZoom;
+		return (tickSquare >= kDisplayWidth) ? 255 : tickSquare;
+	};
+
+	// During a loop crossfade, the incoming pass gets a second, full-height cursor
+	uint8_t incomingTickSquare = 255;
 	if (voiceSample) {
-		int32_t samplePos = voiceSample->getPlaySample(waveformBasicNavigator.sample, guide);
-		if (samplePos >= waveformBasicNavigator.xScroll) {
-			newTickSquare = (samplePos - waveformBasicNavigator.xScroll) / waveformBasicNavigator.xZoom;
-			if (newTickSquare >= kDisplayWidth) {
-				newTickSquare = 255;
-			}
+		newTickSquare = getTickSquare(voiceSample->getPlaySample(waveformBasicNavigator.sample, guide));
+		int32_t incomingSamplePos =
+		    voiceSample->getLoopCrossfadeIncomingPlaySample(waveformBasicNavigator.sample, guide);
+		if (incomingSamplePos >= 0) {
+			incomingTickSquare = getTickSquare(incomingSamplePos);
 		}
 	}
 
 	uint8_t tickSquares[kDisplayHeight];
 	memset(tickSquares, newTickSquare, kDisplayHeight);
-	PadLEDs::setTickSquares(tickSquares, zeroes);
+	PadLEDs::setTickSquares(tickSquares, zeroes, incomingTickSquare);
 }
 
 bool SampleMarkerEditor::shouldAllowExtraScrollRight() {
@@ -1235,14 +1353,12 @@ printSeconds:
 }
 
 void SampleMarkerEditor::loopUnlock() {
-	auto& multiSampleRange = getCurrentMultisampleRange();
-	multiSampleRange.sampleHolder.loopLocked = false;
+	static_cast<SampleHolderForVoice&>(getCurrentSampleHolder()).loopLocked = false;
 	display->displayPopup("FREE");
 }
 
 void SampleMarkerEditor::loopLock() {
-	auto& multiSampleRange = getCurrentMultisampleRange();
-	multiSampleRange.sampleHolder.loopLocked = true;
+	static_cast<SampleHolderForVoice&>(getCurrentSampleHolder()).loopLocked = true;
 	display->displayPopup("LOCK");
 }
 
@@ -1419,3 +1535,5 @@ bool SampleMarkerEditor::renderMainPads(uint32_t whichRows, RGB image[][kDisplay
 
 	return true;
 }
+
+} // namespace deluge::gui

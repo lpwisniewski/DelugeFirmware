@@ -26,6 +26,8 @@
 
 using deluge::hid::display::OLED;
 
+namespace deluge::gui {
+
 UI::UI() {
 	oledShowsUIUnderneath = false;
 }
@@ -43,8 +45,9 @@ void UI::modEncoderButtonAction(uint8_t whichModEncoder, bool on) {
 }
 
 void UI::graphicsRoutine() {
-	if (getRootUI() && canSeeViewUnderneath()) {
-		getRootUI()->graphicsRoutine();
+	RootUI* rootUI = getRootUI();
+	if (rootUI && canSeeViewUnderneath()) {
+		rootUI->graphicsRoutine();
 	}
 }
 
@@ -260,6 +263,16 @@ bool isUIOpen(UI* ui) {
 	}
 	return false;
 }
+
+bool isAnyBrowserOpen() {
+	for (int32_t u = 0; u < numUIsOpen; u++) {
+		if (uiNavigationHierarchy[u]->isBrowser()) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool doesOLEDNeedRendering = false;
 
 void nullifyUIs() {
@@ -288,6 +301,16 @@ void retryMainPadRendering(uint32_t whichRows) {
 void renderingNeededRegardlessOfUI(uint32_t whichMainRows, uint32_t whichSideRows) {
 	whichMainRowsNeedRendering |= whichMainRows;
 	whichSideRowsNeedRendering |= whichSideRows;
+}
+
+UI* getUIShowingColumn(int32_t x) {
+	for (int32_t u = numUIsOpen - 1; u >= 0; u--) {
+		UI* thisUI = uiNavigationHierarchy[u];
+		if (x < kDisplayWidth ? thisUI->renderMainPads() : thisUI->renderSidebar()) {
+			return thisUI;
+		}
+	}
+	return nullptr;
 }
 
 void uiNeedsRendering(UI* ui, uint32_t whichMainRows, uint32_t whichSideRows) {
@@ -376,7 +399,7 @@ void doAnyPendingOLEDRendering() {
 		}
 
 		OLED::clearMainImage();
-		u = std::max(u, 0L);
+		u = std::max<int32_t>(u, 0);
 		for (; u < numUIsOpen; u++) {
 			OLED::stopScrollingAnimation();
 			uiNavigationHierarchy[u]->renderOLED(deluge::hid::display::OLED::main);
@@ -487,6 +510,7 @@ EnumStringMap<UIType, util::to_underlying(UIType::UI_TYPE_COUNT)> uiTypeMap = {
       {UIType::LOAD_MIDI_DEVICE_DEFINITION, "load_midi_device_definition"},
       {UIType::LOAD_PATTERN, "load_pattern"},
       {UIType::LOAD_SONG, "load_song"},
+      {UIType::MIC_VELOCITY, "mic_velocity"},
       {UIType::PERFORMANCE, "performance"},
       {UIType::RENAME, "rename"},
       {UIType::SAMPLE_BROWSER, "sample_browser"},
@@ -504,3 +528,5 @@ const char* UI::getUIName() {
 	return uiTypeMap(getUIType());
 }
 #endif
+
+} // namespace deluge::gui

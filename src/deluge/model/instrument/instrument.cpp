@@ -23,9 +23,14 @@
 #include "model/clip/instrument_clip.h"
 #include "model/instrument/midi_instrument.h"
 #include "model/model_stack.h"
+#include "model/song/song.h"
+#include "playback/mode/session.h"
+#include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
 #include "storage/audio/audio_file_manager.h"
 #include "storage/storage_manager.h"
+#include <array>
+#include <cstddef>
 #include <cstring>
 #include <new>
 
@@ -181,4 +186,34 @@ Error Instrument::setupDefaultAudioFileDir() {
 	// TODO: (Kate) Why is OutputType getting converted to ThingType here???
 	audioFileManager.thingBeginningLoading(static_cast<ThingType>(type));
 	return Error::NONE;
+}
+
+PLACE_SDRAM_TEXT void Instrument::clearMonoExpression() {
+	auto* manager = getParamManager(currentSong);
+	if (manager == nullptr) { // A CV instrument may have no clips.
+		return;
+	}
+	auto* expression = manager->getExpressionParamSet();
+	if (expression == nullptr) {
+		return;
+	}
+	alignas(ModelStackWithAutoParam) std::array<std::byte, MODEL_STACK_MAX_SIZE> memory{};
+	auto* stack = setupModelStackWithSong(memory.data(), currentSong)
+	                  ->addTimelineCounter(getActiveClip())
+	                  ->addOtherTwoThingsButNoNoteRow(toModControllable(), manager)
+	                  ->addParamCollection(expression, manager->getExpressionParamSetSummary());
+	expression->clearValues(stack);
+}
+
+// Whether a linear recording by one of this Instrument's Clips begins very soon, within the time a note played early is
+// still recorded at its start (kLinearRecordingEarlyFirstNoteAllowance), while the Clip given isn't recording linearly.
+bool Instrument::linearRecordingBeginsVerySoon(InstrumentClip* clip) {
+	if (currentPlaybackMode != &session || !session.launchEventAtSwungTickCount
+	    || clip->getCurrentlyRecordingLinearly()) {
+		return false;
+	}
+	int32_t ticksTilLaunch = session.launchEventAtSwungTickCount - playbackHandler.getActualSwungTickCount();
+	int32_t samplesTilLaunch = ticksTilLaunch * playbackHandler.getTimePerInternalTick();
+	return samplesTilLaunch <= kLinearRecordingEarlyFirstNoteAllowance
+	       && currentSong->getClipWithOutputAboutToBeginLinearRecording(this) != nullptr;
 }

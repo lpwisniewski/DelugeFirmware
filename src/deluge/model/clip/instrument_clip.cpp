@@ -30,18 +30,22 @@
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/clip_instance.h"
+#include "model/clip/deferred_note_ons.h"
+#include "model/clip/note_regrouper.h"
 #include "model/consequence/consequence_note_row_mute.h"
-#include "model/consequence/consequence_scale_add_note.h"
 #include "model/drum/drum_name.h"
 #include "model/instrument/cv_instrument.h"
 #include "model/instrument/midi_instrument.h"
 #include "model/iterance/iterance.h"
 #include "model/note/note.h"
+#include "model/note/note_lock_playback.h"
 #include "model/output.h"
+#include "model/scale/accidentals.h"
 #include "model/scale/note_set.h"
 #include "model/scale/preset_scales.h"
 #include "model/scale/scale_change.h"
 #include "model/scale/utils.h"
+#include "model/song/clip_iterators.h"
 #include "model/song/song.h"
 #include "modulation/arpeggiator.h"
 #include "modulation/midi/midi_param.h"
@@ -57,6 +61,7 @@
 #include <array>
 #include <cmath>
 #include <new>
+#include <optional>
 #include <ranges>
 
 #include "playback/mode/playback_mode.h"
@@ -106,11 +111,14 @@ InstrumentClip::InstrumentClip(Song* song) : Clip(ClipType::INSTRUMENT), noteRow
 // You must call prepareForDestruction() before this, preferably by calling Song::deleteClipObject()
 // Will call audio routine!!! Necessary to avoid voice cuts, especially when switching song
 InstrumentClip::~InstrumentClip() {
+	// A held pad's uncommitted lock edits can't outlive their Clip
+	deluge::note_locks::liveEdits.disarmAllOf(static_cast<TimelineCounter*>(this));
 
 	// Note: it's possible that we might be currentlyRecordingLinearly if we're being destructed because of a song-swap.
 	// That's ok. Whereas, for AudioClips, it's made sure that all linear recording is stopped first
 
 	deleteBackedUpParamManagerMIDI();
+	DeferredNoteOns::forgetClip(this);
 }
 
 void InstrumentClip::deleteBackedUpParamManagerMIDI() {
@@ -436,81 +444,42 @@ void InstrumentClip::setPos(ModelStackWithTimelineCounter* modelStack, int32_t n
 	}
 }
 
-Error InstrumentClip::beginLinearRecording(ModelStackWithTimelineCounter* modelStack, int32_t buttonPressLatency) {
-	currentlyRecordingLinearly = true;
+// Records the notes played in the last moments of a count-in (Drum::recordNoteOnEarly(), MelodicInstrument::earlyNotes)
+// at this Clip's start, as the count-in ends: each as recordNoteOn() records a note played at the start, to end at its
+// pad's release, or a tick long if that's been released already.
+void InstrumentClip::recordEarlyNotes(ModelStackWithTimelineCounter* modelStack) {
+	auto record = [&](ModelStackWithNoteRow* modelStackWithNoteRow, int32_t velocity, bool stillActive) {
+		NoteRow* noteRow = modelStackWithNoteRow->getNoteRowAllowNull();
+		if (noteRow == nullptr) {
+			return;
+		}
+		recordNoteOn(modelStackWithNoteRow, velocity, true);
+		if (!stillActive) {
+			noteRow->recordingNotePos_ = -1; // Released already
+		}
+	};
 
 	if (output->type == OutputType::KIT) {
-		Kit* kit = (Kit*)output;
-
-		Action* action = nullptr;
-
-		for (Drum* thisDrum = kit->firstDrum; thisDrum; thisDrum = thisDrum->next) {
-
+		for (Drum* thisDrum = ((Kit*)output)->firstDrum; thisDrum; thisDrum = thisDrum->next) {
 			int32_t velocity = thisDrum->earlyNoteVelocity;
-
 			if (velocity != 0) {
 				thisDrum->earlyNoteVelocity = 0;
-
-				int32_t noteRowIndex;
-				NoteRow* noteRow = getNoteRowForDrum(
-				    thisDrum, &noteRowIndex); // Remember, I'm planning to introduce a faster search/index for this
-				if (noteRow) {
-
-					if (!action) {
-						action = actionLogger.getNewAction(ActionType::RECORD, ActionAddition::ALLOWED);
-					}
-
-					ModelStackWithNoteRow* modelStackWithNoteRow = modelStack->addNoteRow(noteRowIndex, noteRow);
-					int32_t probability = noteRow->getDefaultProbability();
-					Iterance iterance = noteRow->getDefaultIterance();
-					int32_t fill = noteRow->getDefaultFill(modelStackWithNoteRow);
-					noteRow->attemptNoteAdd(0, 1, velocity, probability, iterance, fill, modelStackWithNoteRow, action);
-					if (!thisDrum->earlyNoteStillActive) {
-						D_PRINTLN("skipping next note");
-
-						// We just inserted a note-on for an "early" note that is still sounding at time 0, so ignore
-						// note-ons until at least tick 1 to avoid double-playing that note
-						noteRow->ignoreNoteOnsBefore_ = 1;
-					}
-				}
+				record(getNoteRowForDrum(modelStack, thisDrum), velocity, thisDrum->earlyNoteStillActive);
 			}
 		}
 	}
-
 	else {
 		MelodicInstrument* melodicInstrument = (MelodicInstrument*)output;
-		if (!melodicInstrument->earlyNotes.empty()) {
-
-			Action* action = actionLogger.getNewAction(ActionType::RECORD, ActionAddition::ALLOWED);
-			bool scaleAltered = false;
-
-			for (auto [note, noteInfo] : melodicInstrument->earlyNotes) {
-				const auto [velocity, still_active] = noteInfo;
-
-				ModelStackWithNoteRow* modelStackWithNoteRow =
-				    getOrCreateNoteRowForYNote(note, modelStack, action, &scaleAltered);
-				NoteRow* noteRow = modelStackWithNoteRow->getNoteRowAllowNull();
-				if (noteRow != nullptr) {
-					int32_t probability = noteRow->getDefaultProbability();
-					Iterance iterance = noteRow->getDefaultIterance();
-					int32_t fill = noteRow->getDefaultFill(modelStackWithNoteRow);
-					noteRow->attemptNoteAdd(0, 1, velocity, probability, iterance, fill, modelStackWithNoteRow, action);
-					if (!still_active) {
-						// We just inserted a note-on for an "early" note that is still sounding at time 0, so ignore
-						// note-ons until at least tick 1 to avoid double-playing that note
-						noteRow->ignoreNoteOnsBefore_ = 1;
-					}
-				}
-			}
-
-			// If this caused the scale to change, update scroll
-			if (action != nullptr && scaleAltered) {
-				action->updateYScrollClipViewAfter();
-			}
-			melodicInstrument->earlyNotes.clear();
+		for (auto [note, noteInfo] : melodicInstrument->earlyNotes) {
+			record(getOrCreateNoteRowForYNote(note, modelStack), noteInfo.velocity, noteInfo.still_active);
 		}
+		melodicInstrument->earlyNotes.clear();
 	}
+}
 
+Error InstrumentClip::beginLinearRecording(ModelStackWithTimelineCounter* modelStack, int32_t buttonPressLatency) {
+	currentlyRecordingLinearly = true;
+	recordEarlyNotes(modelStack);
 	return Clip::beginLinearRecording(modelStack, buttonPressLatency);
 }
 
@@ -893,9 +862,12 @@ doNewProbability:
 					}
 				}
 
-				// probability, iterance and fill conditions have passed
+				// probability, iterance and fill conditions have passed. If the note couldn't get a voice in this
+				// render anyway, it may be held back to be sent in a later one (see DeferredNoteOns)
 				if (conditionPassed) {
-					sendPendingNoteOn(modelStack, &pendingNoteOnList.pendingNoteOns[i]);
+					if (!DeferredNoteOns::tryDefer(this, pendingNoteOnList.pendingNoteOns[i])) {
+						sendPendingNoteOn(modelStack, &pendingNoteOnList.pendingNoteOns[i]);
+					}
 				}
 				else {
 					pendingNoteOnList.pendingNoteOns[i].noteRow->sequenced = false;
@@ -920,13 +892,25 @@ void InstrumentClip::sendPendingNoteOn(ModelStackWithTimelineCounter* modelStack
 	int16_t mpeValues[kNumExpressionDimensions];
 	pendingNoteOn->noteRow->getMPEValues(modelStackWithNoteRow, mpeValues);
 
+	// Voice::noteOn picks the note's parameter locks up from here - for a note that waited, as they were when it was
+	// due
+	std::optional<deluge::note_locks::PendingScope> locks;
+	if (pendingNoteOn->locksWhenDue != nullptr) {
+		locks.emplace(*pendingNoteOn->locksWhenDue, pendingNoteOn->locks);
+	}
+	else {
+		locks.emplace(modelStack->song->noteLocks, pendingNoteOn->locks.lockSet,
+		              deluge::note_locks::liveEdits.findByTag(pendingNoteOn->locks.liveTag));
+	}
+
 	if (output->type == OutputType::KIT) {
 		ModelStackWithThreeMainThings* modelStackWithThreeMainThings = modelStackWithNoteRow->addOtherTwoThings(
 		    pendingNoteOn->noteRow->drum->toModControllable(), &pendingNoteOn->noteRow->paramManager);
 
 		pendingNoteOn->noteRow->drum->kit->noteOnPreKitArp(modelStackWithThreeMainThings, pendingNoteOn->noteRow->drum,
 		                                                   pendingNoteOn->velocity, mpeValues, MIDI_CHANNEL_NONE,
-		                                                   pendingNoteOn->sampleSyncLength, pendingNoteOn->ticksLate);
+		                                                   pendingNoteOn->sampleSyncLength, pendingNoteOn->ticksLate, 0,
+		                                                   pendingNoteOn->noteMightBeConstant);
 	}
 	else {
 		ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
@@ -1036,10 +1020,32 @@ ModelStackWithNoteRow* InstrumentClip::getNoteRowForDrum(ModelStackWithTimelineC
 }
 
 NoteRow* InstrumentClip::getNoteRowForDrum(Drum* drum, int32_t* getIndex) {
+	int32_t numRows = noteRows.getNumElements();
 
-	for (int32_t i = 0; i < noteRows.getNumElements(); i++) {
+	// A SoundDrum has at most one NoteRow in a Clip, so if the row where we last found it still has it, it's the one.
+	// Kits look up every sounding drum's row on every render, so this saves walking the rows each time. Not for other
+	// drums: a song from before V2.0 can have two rows on the same gate channel's GateDrum, and many rows can have no
+	// drum at all. For those, the first row is the one to find
+	bool useHint = (drum != nullptr && drum->type == DrumType::SOUND);
+	if (useHint) {
+		int32_t hint = drum->noteRowIndexHint;
+		if (hint >= 0 && hint < numRows) {
+			NoteRow* hintedNoteRow = noteRows.getElement(hint);
+			if (hintedNoteRow->drum == drum) {
+				if (getIndex) {
+					*getIndex = hint;
+				}
+				return hintedNoteRow;
+			}
+		}
+	}
+
+	for (int32_t i = 0; i < numRows; i++) {
 		NoteRow* thisNoteRow = noteRows.getElement(i);
 		if (thisNoteRow->drum == drum) {
+			if (useHint) {
+				drum->noteRowIndexHint = i;
+			}
 			if (getIndex) {
 				*getIndex = i;
 			}
@@ -1075,11 +1081,9 @@ foundIt:
 	return modelStack->addNoteRow(i, thisNoteRow);
 }
 
-// Beware - this may change yScroll (via currentSong->setRootNote())
-// *scaleAltered will not be set to false first - set it yourself. So that this can be called multiple times
+// This never changes the scale: a note outside the scale of a scale-mode clip just gets an "accidental" row.
 ModelStackWithNoteRow* InstrumentClip::getOrCreateNoteRowForYNote(int32_t yNote,
-                                                                  ModelStackWithTimelineCounter* modelStack,
-                                                                  Action* action, bool* scaleAltered) {
+                                                                  ModelStackWithTimelineCounter* modelStack) {
 	ModelStackWithNoteRow* modelStackWithNoteRow = getNoteRowForYNote(yNote, modelStack);
 
 	// If one didn't already exist, create one
@@ -1089,41 +1093,6 @@ ModelStackWithNoteRow* InstrumentClip::getOrCreateNoteRowForYNote(int32_t yNote,
 
 		// If that created successfully (i.e. enough RAM)...
 		if (thisNoteRow) {
-
-			// Check that this yNote is allowed within our scale, if we have a scale. And if not allowed, then...
-			if (!modelStack->song->isYNoteAllowed(yNote, inScaleMode)) {
-
-				if (scaleAltered) {
-					*scaleAltered = true;
-				}
-
-				// Recalculate the scale
-				int32_t newI = thisNoteRow->notes.insertAtKey(
-				    0); // Total hack - make it look like the NoteRow has a Note, so it doesn't get discarded during
-				        // setRootNote(). We set it back (and then will soon give it a real note) really soon
-				modelStack->song->setRootNote(modelStack->song->key.rootNote);
-
-				thisNoteRow = getNoteRowForYNote(yNote); // Must re-get it
-				if (!thisNoteRow) {
-					FREEZE_WITH_ERROR("E -1");
-					return modelStackWithNoteRow; // Still has no NoteRow - same as the out-of-RAM case
-				}
-
-				thisNoteRow->notes.empty(); // Undo our "total hack", above
-
-				if (action) {
-					void* consMemory = GeneralMemoryAllocator::get().allocLowSpeed(sizeof(ConsequenceScaleAddNote));
-
-					if (consMemory) {
-						ConsequenceScaleAddNote* newConsequence =
-						    new (consMemory) ConsequenceScaleAddNote((yNote + 120) % 12);
-						action->addConsequence(newConsequence);
-					}
-
-					action->modeNotes[AFTER] = modelStack->song->key.modeNotes;
-				}
-			}
-
 			modelStackWithNoteRow->setNoteRow(thisNoteRow, yNote);
 		}
 	}
@@ -1245,26 +1214,20 @@ RGB InstrumentClip::getMainColourFromY(int32_t yNote, int8_t noteRowColourOffset
 	return RGB::fromHue((yNote + colourOffset + noteRowColourOffset) * -8 / 3);
 }
 
-void InstrumentClip::replaceMusicalMode(const ScaleChange& changes, ModelStackWithTimelineCounter* modelStack) {
+int32_t InstrumentClip::getDisplayAnchorYNote(int32_t yNote, Song* song) {
 	if (!isScaleModeClip()) {
-		return;
+		return yNote;
 	}
-	// Find all NoteRows which belong to this scale, and change their note
-	//
-	// TODO: There probably should not be _any_ rows which don't below to the
-	// current scale? FREEZE_WITH_ERROR?
-	MusicalKey key = modelStack->song->key;
-	for (int32_t i = 0; i < noteRows.getNumElements(); i++) {
-		NoteRow* thisNoteRow = noteRows.getElement(i);
-		int8_t degree = key.degreeOf(thisNoteRow->y);
-		if (degree >= 0) {
-			ModelStackWithNoteRow* modelStackWithNoteRow =
-			    modelStack->addNoteRow(getNoteRowId(thisNoteRow, i), thisNoteRow);
+	return song->key.accidentalAnchor(yNote, song->key.prefersFlats());
+}
 
-			thisNoteRow->stopCurrentlyPlayingNote(modelStackWithNoteRow); // Otherwise we'd leave a MIDI note playing
-			thisNoteRow->y += changes[degree];
-		}
+bool InstrumentClip::replaceMusicalMode(const ScaleChange& changes, ModelStackWithTimelineCounter* modelStack,
+                                        deluge::accidentals::AccidentalHandling accidentalHandling,
+                                        int32_t pendingTranspose) {
+	if (!isScaleModeClip()) {
+		return false;
 	}
+	bool rowsRestructured = NoteRegrouper{*this, modelStack}.regroup(changes, accidentalHandling, pendingTranspose);
 
 	uint8_t oldSize = changes.source.scaleSize();
 	uint8_t newSize = changes.target.scaleSize();
@@ -1274,23 +1237,7 @@ void InstrumentClip::replaceMusicalMode(const ScaleChange& changes, ModelStackWi
 	int yDegree = yScroll - (yOctave * oldSize);
 	// Take scale size changes into account and adjust yScroll to keep same octave visible
 	yScroll = yOctave * newSize + yDegree;
-}
-
-void InstrumentClip::noteRemovedFromMode(int32_t yNoteWithinOctave, Song* song) {
-	if (!isScaleModeClip()) {
-		return;
-	}
-
-	for (int32_t i = 0; i < noteRows.getNumElements();) {
-		NoteRow* thisNoteRow = noteRows.getElement(i);
-
-		if ((thisNoteRow->y + 120) % 12 == yNoteWithinOctave) {
-			noteRows.deleteNoteRowAtIndex(i);
-		}
-		else {
-			i++;
-		}
-	}
+	return rowsRestructured;
 }
 
 void InstrumentClip::seeWhatNotesWithinOctaveArePresent(NoteSet& notesWithinOctavePresent, MusicalKey key) {
@@ -1306,6 +1253,38 @@ void InstrumentClip::seeWhatNotesWithinOctaveArePresent(NoteSet& notesWithinOcta
 		else {
 			noteRows.deleteNoteRowAtIndex(i);
 		}
+	}
+}
+
+void InstrumentClip::seeWhatAnchorsWithinOctaveArePresent(NoteSet& anchorsWithinOctavePresent, MusicalKey key,
+                                                          const MusicalKey& lineageKey) {
+	const deluge::accidentals::SpelledKey spelledLineageKey{lineageKey};
+	for (int32_t i = 0; i < noteRows.getNumElements();) {
+		NoteRow* thisNoteRow = noteRows.getElement(i);
+
+		// If this NoteRow has no notes, delete it, otherwise we'll have problems as the musical mode is changed
+		if (thisNoteRow->hasNoNotes()) {
+			noteRows.deleteNoteRowAtIndex(i);
+			continue;
+		}
+
+		// An in-key row is its own anchor, and an accidental row has the anchor it is displayed on. All its notes
+		// without an AnchorMarker share that, so only the first of them needs counting; marked notes name their own.
+		int32_t y = thisNoteRow->getNoteCode();
+		bool unmarkedCounted = false;
+		for (int32_t n = 0; n < thisNoteRow->notes.getNumElements(); n++) {
+			AnchorMarker marker = thisNoteRow->notes.getElement(n)->anchorMarker;
+			if (marker.isDerived() && unmarkedCounted) {
+				continue;
+			}
+			unmarkedCounted = unmarkedCounted || marker.isDerived();
+			int32_t anchor = deluge::accidentals::lineageAnchor(y, marker, spelledLineageKey);
+			// An anchor which is no longer in the key counts for nothing
+			if (lineageKey.isInKey(anchor)) {
+				anchorsWithinOctavePresent.add(key.intervalOf(anchor));
+			}
+		}
+		i++;
 	}
 }
 
@@ -1375,20 +1354,25 @@ bool InstrumentClip::nudgeNotesVertically(int32_t direction, VerticalNudgeType t
 		// Scale clip changing less than an octave, transpose by scale note jumps
 		for (int32_t interval = 0; interval < 12; interval++) {
 			int32_t degree = key.modeNotes.degreeOf(interval);
-			int32_t newDegree;
-			if (degree >= 0) {
-				newDegree = degree + change;
+			if (degree < 0) {
+				continue; // Accidentals follow their display anchor, below
 			}
-			else {
-				// Out of scale, so it sits between two degrees: land it on the
-				// neighbouring degree in the direction we're travelling.
-				int32_t degreesBelow = key.modeNotes.degreesBelow(interval);
-				newDegree = (change > 0) ? degreesBelow + change - 1 : degreesBelow + change;
-			}
+			int32_t newDegree = degree + change;
 			// A degree outside the scale's bounds wraps into the octave above or below.
 			int32_t wrappedDegree = mod(newDegree, numModeNotes);
 			int32_t octaves = (newDegree - wrappedDegree) / numModeNotes;
 			shiftForInterval[interval] = key.modeNotes[wrappedDegree] + 12 * octaves - interval;
+		}
+
+		// Out of scale rows (accidentals) move by the same number of semitones as the in-scale row they are
+		// displayed on, so they keep their relation to it.
+		bool flats = key.prefersFlats();
+		for (int32_t interval = 0; interval < 12; interval++) {
+			if (key.modeNotes.has(interval)) {
+				continue;
+			}
+			int32_t anchorNote = key.accidentalAnchor(key.rootNote + interval, flats);
+			shiftForInterval[interval] = shiftForInterval[key.intervalOf(anchorNote)];
 		}
 	}
 
@@ -1411,10 +1395,21 @@ bool InstrumentClip::nudgeNotesVertically(int32_t direction, VerticalNudgeType t
 		if (thisNoteRow->hasNoNotes()) {
 			continue;
 		}
-		int32_t newYNote = thisNoteRow->y + shiftFor(thisNoteRow);
-		if (!anyNotesFound || (change > 0 ? newYNote > extremeNewYNote : newYNote < extremeNewYNote)) {
-			extremeNewYNote = newYNote;
-			anyNotesFound = true;
+		// Marked notes move by their anchor's shift rather than their row's, so each note gets a vote
+		auto vote = [&](int32_t newYNote) {
+			if (!anyNotesFound || (change > 0 ? newYNote > extremeNewYNote : newYNote < extremeNewYNote)) {
+				extremeNewYNote = newYNote;
+				anyNotesFound = true;
+			}
+		};
+		vote(thisNoteRow->y + shiftFor(thisNoteRow));
+		for (int32_t n = 0; n < thisNoteRow->notes.getNumElements(); n++) {
+			AnchorMarker marker = thisNoteRow->notes.getElement(n)->anchorMarker;
+			if (!marker.isDerived()) {
+				// A marker names its anchor outright, whatever the key
+				int32_t anchor = thisNoteRow->y + marker.semitonesToAnchor();
+				vote(thisNoteRow->y + shiftForInterval[key.intervalOf(anchor)]);
+			}
 		}
 	}
 	// Nothing to transpose, and moving the rows and the scroll in step would be invisible
@@ -1429,6 +1424,9 @@ bool InstrumentClip::nudgeNotesVertically(int32_t direction, VerticalNudgeType t
 	// Make sure no notes sounding
 	stopAllNotesPlaying(modelStack);
 
+	// A scale clip nudged by scale degrees moves its notes one at a time, so that it stays reversible. Otherwise every
+	// row moves by the fixed amount.
+	bool perNote = isScaleModeClip() && std::abs(change) != numModeNotes;
 	for (int32_t i = 0; i < noteRows.getNumElements();) {
 		NoteRow* thisNoteRow = noteRows.getElement(i);
 		int32_t newYNote = thisNoteRow->y + shiftFor(thisNoteRow);
@@ -1441,8 +1439,23 @@ bool InstrumentClip::nudgeNotesVertically(int32_t direction, VerticalNudgeType t
 			continue;
 		}
 
-		thisNoteRow->y = newYNote;
+		if (!perNote) {
+			thisNoteRow->y = newYNote;
+		}
 		i++;
+	}
+
+	if (perNote) {
+		// Express the nudge as a semitone shift per scale degree. The mode doesn't change. Accidentals follow their
+		// anchor, and rows landing on each other are merged.
+		ScaleChange nudge;
+		nudge.source = key.modeNotes;
+		nudge.target = key.modeNotes;
+		for (int32_t degree = 0; degree < numModeNotes; degree++) {
+			nudge[degree] = shiftForInterval[key.modeNotes[degree]];
+		}
+		// The caller clears the undo history whatever this did to the rows
+		(void)NoteRegrouper{*this, modelStack}.regroup(nudge, deluge::accidentals::AccidentalHandling::FOLLOW_ANCHOR);
 	}
 
 	yScroll += change;
@@ -1501,8 +1514,8 @@ bool InstrumentClip::renderAsSingleRow(ModelStackWithTimelineCounter* modelStack
 		}
 
 		thisNoteRow->renderRow(editorScreen, mainColour, tailColour, blurColour, image, occupancyMask, false,
-		                       loopLength, rowAllowsNoteTails, kDisplayWidth, xScroll, xZoom, xStart, xEnd,
-		                       drawRepeats);
+		                       loopLength, rowAllowsNoteTails, kDisplayWidth, xScroll, xZoom, xStart, xEnd, drawRepeats,
+		                       thisNoteRow->locksTakeEffect(this));
 	}
 	if (addUndefinedArea) {
 		drawUndefinedArea(xScroll, xZoom, loopLength, image, occupancyMask, kDisplayWidth, editorScreen,
@@ -1523,86 +1536,6 @@ int32_t InstrumentClip::getYNoteFromYVisual(int32_t yVisual, Song* song) {
 	else {
 		return song->getYNoteFromYVisual(yVisual, inScaleMode);
 	}
-}
-
-int32_t InstrumentClip::guessRootNote(Song* song, int32_t previousRoot) {
-	NoteSet notesPresent;
-
-	// It's important this comes before noteRows.getNumElements(), since fetching
-	// used notes also deletes empty note rows!
-	seeWhatNotesWithinOctaveArePresent(notesPresent, song->key);
-
-	// If no NoteRows, not much we can do
-	if (noteRows.getNumElements() == 0) {
-		return previousRoot;
-	}
-
-	previousRoot = previousRoot % 12;
-	if (previousRoot < 0) {
-		previousRoot += 12;
-	}
-
-	int32_t lowestNote = noteRows.getElement(0)->getNoteCode() % 12;
-	if (lowestNote < 0) {
-		lowestNote += 12;
-	}
-
-	uint8_t lowestIncompatibility = 255;
-	uint8_t mostViableRoot = 0;
-
-	// Go through each possible root note
-	for (int32_t root = 0; root < 12; root++) {
-		uint8_t incompatibility = 255;
-
-		if (notesPresent.has(root)) { // || root == previousRoot) {
-			// Assess viability of this being the root note
-			uint8_t majorIncompatibility = 0;
-			if (notesPresent.has((root + 1) % 12)) {
-				majorIncompatibility++;
-			}
-			if (notesPresent.has((root + 3) % 12)) {
-				majorIncompatibility += 2;
-			}
-			if (notesPresent.has((root + 6) % 12)) {
-				majorIncompatibility++;
-			}
-			if (notesPresent.has((root + 8) % 12)) {
-				majorIncompatibility++;
-			}
-			if (notesPresent.has((root + 10) % 12)) {
-				majorIncompatibility++;
-			}
-
-			uint8_t minorIncompatibility = 0;
-			if (notesPresent.has((root + 1) % 12)) {
-				minorIncompatibility++;
-			}
-			if (notesPresent.has((root + 4) % 12)) {
-				minorIncompatibility += 2;
-			}
-			if (notesPresent.has((root + 6) % 12)) {
-				minorIncompatibility++;
-			}
-			if (notesPresent.has((root + 9) % 12)) {
-				minorIncompatibility++;
-			}
-			if (notesPresent.has((root + 11) % 12)) {
-				minorIncompatibility++;
-			}
-
-			incompatibility = std::min(majorIncompatibility, minorIncompatibility);
-		}
-
-		if (incompatibility < lowestIncompatibility
-		    || (incompatibility == lowestIncompatibility
-		        && (root == lowestNote || root == previousRoot // Favour the previous root and the lowest note
-		            ))) {
-			lowestIncompatibility = incompatibility;
-			mostViableRoot = root;
-		}
-	}
-
-	return mostViableRoot;
 }
 
 int32_t InstrumentClip::getNumNoteRows() {
@@ -1635,6 +1568,9 @@ Error InstrumentClip::setNonAudioInstrument(Instrument* newInstrument, Song* son
 		}
 	}
 	output = newInstrument;
+	if (newInstrument->type == OutputType::MIDI_OUT) {
+		newInstrument->toModControllable()->bindPresetValues(&paramManager);
+	}
 	affectEntire = true; // Moved here from changeInstrument, March 2021
 
 	return Error::NONE;
@@ -2200,6 +2136,8 @@ void InstrumentClip::setBackedUpParamManagerMIDI(ParamManagerForTimeline* newOne
 		// Delete the old one
 		backedUpParamManagerMIDI.destructAndForgetParamCollections();
 	}
+	// Materialize while the previous output still owns its baseline storage.
+	newOne->getMIDIParamCollection()->params.bindPresetValues(nullptr);
 	backedUpParamManagerMIDI.stealParamCollectionsFrom(newOne);
 }
 
@@ -2209,6 +2147,7 @@ void InstrumentClip::restoreBackedUpParamManagerMIDI(ModelStackWithModControllab
 	}
 
 	paramManager.stealParamCollectionsFrom(&backedUpParamManagerMIDI);
+	modelStack->modControllable->bindPresetValues(&paramManager);
 
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
 	ModelStackWithThreeMainThings* modelStackWithThreeMainThings = modelStack->addParamManager(&paramManager);
@@ -2451,13 +2390,25 @@ void InstrumentClip::writeDataToFile(Serializer& writer, Song* song) {
 			}
 			// no matching drum found
 			if (drumIndex != -1) {
-				thisNoteRow->writeToFile(writer, drumIndex, this);
+				thisNoteRow->writeToFile(writer, drumIndex, this, song);
 			}
 		}
 
 		writer.writeArrayEnding("noteRows");
 	}
 }
+
+namespace {
+// Before 1.5, an unsynced arp rate's number meant a different rate, which a song converts as it loads.
+bool arpRateConverts(ArpeggiatorSettings const& settings) {
+	return settings.mode != ArpMode::OFF && settings.syncLevel == SYNC_LEVEL_NONE;
+}
+// Whether a synth converted its own rate as it was read (Sound::readFromFile()), by its own arp settings.
+bool synthConvertedArpRate(Output* output) {
+	return output != nullptr && output->type == OutputType::SYNTH
+	       && arpRateConverts(static_cast<SoundInstrument*>(output)->defaultArpSettings);
+}
+} // namespace
 
 Error InstrumentClip::readFromFile(Deserializer& reader, Song* song) {
 
@@ -2489,6 +2440,9 @@ someError:
 	String instrumentPresetName;
 	String instrumentPresetDirPath;
 	bool dirPathHasBeenSpecified = false;
+	// Whether the clip's arp rate is converted already: taken from its synth, or from another clip, which converted
+	// theirs, or not, as they were read.
+	bool arp_rate_converted = false;
 
 	int32_t readAutomationUpToPos = kMaxSequenceLength;
 
@@ -2804,8 +2758,12 @@ createNewParamManager:
 				if (error != Error::NONE) {
 					goto someError;
 				}
+				arp_rate_converted = synthConvertedArpRate(output);
 			}
-			Sound::readParamsFromFile(reader, &paramManager, readAutomationUpToPos);
+			if (Sound::readParamsFromFile(reader, &paramManager, readAutomationUpToPos)) {
+				arp_rate_converted = false;
+			}
+			paramManager.getPatchCableSet()->convertLegacyUnipolarCables(paramManager, readAutomationUpToPos);
 		}
 
 		else if (!strcmp(tagName, "kitParams")) {
@@ -2882,6 +2840,7 @@ doReadExpressionParam:
 			ExpressionParamSet* expressionParams = (ExpressionParamSet*)summary->paramCollection;
 			if (expressionParams) {
 				expressionParams->readFromFile(reader, summary, readAutomationUpToPos);
+				continue; // It exits the tag itself.
 			}
 		}
 
@@ -2908,6 +2867,7 @@ doReadBendRange:
 		reader.exitTag();
 	}
 	reader.match('}'); // Close values object.
+
 	// Some stuff for song files before V2.0, where the Instrument would have been loaded at this point
 
 	// For song files from before V2.0, where Instruments were stored within the Clip (which was called a Track back
@@ -2945,6 +2905,7 @@ doReadBendRange:
 				bool success = song->getBackedUpParamManagerPreferablyWithClip((ModControllableAudio*)modControllable,
 				                                                               this, &paramManager);
 				if (success) {
+					arp_rate_converted = synthConvertedArpRate(output);
 					char modelStackMemory[MODEL_STACK_MAX_SIZE];
 					ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
 					    setupModelStackWithThreeMainThingsButNoNoteRow(modelStackMemory, song, modControllable, this,
@@ -2982,11 +2943,27 @@ doReadBendRange:
 						if (error != Error::NONE) {
 							goto someError;
 						}
+						// That clip noted whether its rate is converted, which its own settings don't show if it took
+						// the rate from its synth.
+						arp_rate_converted = instrumentWasLoadedByReferenceFromClip->arp_rate_converted_on_load_;
 					}
 				}
 			}
 		}
 	}
+
+	// Correct different non-synced rates of old song files
+	// In a perfect world, we'd do this for Kits, MIDI and CV too
+	// Converted as they're read, as a synth's own are (Sound::readFromFile()), before claiming the output binds them to
+	// a baseline. A rate taken from the synth, or from another clip, may be converted already.
+	if (song_firmware_version
+	        < FirmwareVersion::official({.major = 1, .minor = 5, .patch = 0, .pre_release = "pretest"})
+	    && (output != nullptr ? output->type : outputTypeWhileLoading) == OutputType::SYNTH
+	    && paramManager.containsAnyMainParamCollections() && !arp_rate_converted && arpRateConverts(arpSettings)) {
+		paramManager.getPatchedParamSet()->params[params::GLOBAL_ARP_RATE].shiftValues((1 << 30) + (1 << 28));
+		arp_rate_converted = true;
+	}
+	arp_rate_converted_on_load_ = arp_rate_converted;
 
 	// Pre V3.2.0 (and also for some of 3.2's alpha phase), bend range wasn't adjustable, wasn't written in the file,
 	// and was always 12.
@@ -3089,10 +3066,28 @@ expressionParam:
 					}
 					reader.exitTag("cc");
 				}
+				else if (strcmp(tagName, "valueLayered") == 0) {
+					if (param != nullptr) {
+						Error error = paramManager.getMIDIParamCollection()->readLayeredParam(*param, reader,
+						                                                                      readAutomationUpToPos);
+						if (error == Error::INSUFFICIENT_RAM) {
+							return error;
+						}
+						if (expressionParams != nullptr && param->isAutomated()) {
+							expressionParams->paramHasAutomationNow(summary, paramId);
+						}
+					}
+					reader.exitTag("valueLayered");
+				}
 				else if (!strcmp(tagName, "value")) {
 					if (param) {
 
-						Error error = param->readFromFile(reader, readAutomationUpToPos);
+						// A CC read from an older song is sent on the first playback after loading, as one read
+						// from the current format is.
+						Error error = expressionParams != nullptr
+						                  ? param->readFromFile(reader, readAutomationUpToPos)
+						                  : paramManager.getMIDIParamCollection()->readLegacyParam(
+						                        *param, reader, readAutomationUpToPos);
 						if (error != Error::NONE) {
 							return error;
 						}
@@ -3217,6 +3212,19 @@ useRootNote:
 	}
 }
 
+namespace {
+// Whether any Clip other than `clip` (of the same Kit) has a NoteRow for the Drum
+bool drumIsUsedByAnotherClipOf(Song* song, InstrumentClip* clip, Drum* drum) {
+	for (Clip* other : AllClips::everywhere(song)) {
+		if (other != clip && other->output == clip->output
+		    && static_cast<InstrumentClip*>(other)->getNoteRowForDrum(drum) != nullptr) {
+			return true;
+		}
+	}
+	return false;
+}
+} // namespace
+
 // Returns whether whole Clip should be deleted
 bool InstrumentClip::deleteSoundsWhichWontSound(Song* song) {
 
@@ -3242,10 +3250,10 @@ bool InstrumentClip::deleteSoundsWhichWontSound(Song* song) {
 				// effect. Thanks
 
 				// We'd ultimately love to just delete the Drum. But beware that multiple NoteRows in different Clips
-				// may have the same Drum. We used to just delete it, leading to a crash sometimes! Now, if we just do
-				// this for the active Clip, it should be ok right, cos no other Clip is going to be doing anything on
-				// its NoteRow?
-				if (clipIsActive && noteRow->drum) {
+				// may have the same Drum. We used to just delete it, leading to a crash sometimes! Now we only do this
+				// for the active Clip - but other Clips of this Kit can survive Song::deleteSoundsWhichWontSound()
+				// (e.g. the one the view is showing), so also check that none of them has a NoteRow for the Drum.
+				if (clipIsActive && noteRow->drum && !drumIsUsedByAnotherClipOf(song, this, noteRow->drum)) {
 
 					// Voices must not outlive their Sound - kill any before it's deallocated below, in all builds
 					if (noteRow->drum->type == DrumType::SOUND
@@ -3683,7 +3691,8 @@ bool InstrumentClip::isScrollWithinRange(int32_t scrollAmount, int32_t newYNote)
 	}
 
 	else if (output->type == OutputType::CV) {
-		int32_t newVoltage = cvEngine.calculateVoltage(newYNote, ((CVInstrument*)output)->getChannel());
+		// getChannel() is 2 in "both" mode, which isn't a CV channel; pitch is on getPitchChannel()
+		int32_t newVoltage = cvEngine.calculateVoltage(newYNote, ((CVInstrument*)output)->getPitchChannel());
 		if (scrollAmount >= 0) {
 			if (newVoltage >= 65536 && newYNote > getTopYNote()) {
 				return false;
@@ -4154,6 +4163,17 @@ haveNoDrum:
 		}
 	}
 
+	if (auto* owner = output->toModControllable()) {
+		owner->bindPresetValues(&paramManager);
+	}
+	if (output->type == OutputType::KIT) {
+		for (int32_t i = 0; i < noteRows.getNumElements(); ++i) {
+			auto* row = noteRows.getElement(i);
+			if ((row->drum != nullptr) && row->drum->type == DrumType::SOUND) {
+				static_cast<SoundDrum*>(row->drum)->bindPresetValues(&row->paramManager);
+			}
+		}
+	}
 	return Error::NONE;
 }
 
@@ -4207,7 +4227,8 @@ void InstrumentClip::finishLinearRecording(ModelStackWithTimelineCounter* modelS
 						// I'm guessing I deliberately didn't send the Action in here, cos didn't want to
 						// make this Note on the new InstrumentClip undoable?
 						newNoteRow->attemptNoteAdd(0, lastNote->length, lastNote->velocity, lastNote->probability,
-						                           lastNote->iterance, lastNote->fill, modelStackWithNoteRow, nullptr);
+						                           lastNote->iterance, lastNote->fill, modelStackWithNoteRow, nullptr,
+						                           lastNote->lockSet);
 						// Make sure we don't double-play the note
 						newNoteRow->ignoreNoteOnsBefore_ = 1;
 					}
@@ -4421,6 +4442,19 @@ ModelStackWithNoteRow* InstrumentClip::duplicateModelStackForClipBeingRecordedFr
 
 extern int16_t zeroMPEValues[kNumExpressionDimensions];
 
+// The number of sequencer ticks recording quantizes notes to, or 0 if it doesn't
+int32_t InstrumentClip::getRecordQuantizeInterval(Song* song) {
+	if (!FlashStorage::recordQuantizeLevel) {
+		return 0;
+	}
+	// If triplets are currently enabled in the song
+	uint32_t baseThing = song->tripletsOn ? 4 : 3;
+	// If this is larger than 0x7fffffff we have significant problems down the line, so just cast here so we're honest.
+	return static_cast<int32_t>(baseThing
+	                            << (8 + song->insideWorldTickMagnitude + song->insideWorldTickMagnitudeOffsetFromBPM
+	                                - FlashStorage::recordQuantizeLevel));
+}
+
 void InstrumentClip::recordNoteOn(ModelStackWithNoteRow* modelStack, int32_t velocity, bool forcePos0,
                                   int16_t const* mpeValuesOrNull, int32_t fromMIDIChannel) {
 
@@ -4432,25 +4466,23 @@ void InstrumentClip::recordNoteOn(ModelStackWithNoteRow* modelStack, int32_t vel
 	bool reversed = modelStack->isCurrentlyPlayingReversed();
 	int32_t effectiveLength = modelStack->getLoopLength();
 
+	// Where the pad was pressed and where the note goes, before any wrapping round the loop, for its note off
+	int32_t pressedAt = 0;
+	int32_t noteOnAt = 0;
+
 	if (forcePos0) {
 		noteRow->ignoreNoteOnsBefore_ = 1;
 	}
 	else {
 		uint32_t unquantizedPos = modelStack->getLivePos();
+		pressedAt = static_cast<int32_t>(unquantizedPos);
+		noteOnAt = pressedAt;
 
 		bool quantizedLater = false;
 
 		if (FlashStorage::recordQuantizeLevel) {
-			// If triplets are currently enabled in the song
-			uint32_t baseThing = modelStack->song->tripletsOn ? 4 : 3;
 			// Number of sequencer ticks we're quantizing to.
-			//
-			// If this is larger than 0x7fffffff we have significant problems down the line, so just cast here so we're
-			// honest.
-			auto quantizeInterval =
-			    static_cast<int32_t>(baseThing << (8 + modelStack->song->insideWorldTickMagnitude
-			                                       + modelStack->song->insideWorldTickMagnitudeOffsetFromBPM
-			                                       - FlashStorage::recordQuantizeLevel));
+			const int32_t quantizeInterval = getRecordQuantizeInterval(modelStack->song);
 			auto offset = static_cast<int32_t>(unquantizedPos % quantizeInterval);
 			quantizedPos = static_cast<int32_t>(unquantizedPos - static_cast<uint32_t>(offset));
 
@@ -4461,6 +4493,8 @@ void InstrumentClip::recordNoteOn(ModelStackWithNoteRow* modelStack, int32_t vel
 				amountLaterThanMiddle = 1 - amountLaterThanMiddle;
 			}
 			quantizedLater = (amountLaterThanMiddle >= 0);
+			pressedAt = static_cast<int32_t>(unquantizedPos);
+			noteOnAt = quantizedPos + ((quantizedLater != reversed) ? quantizeInterval : 0);
 
 			// If quantizing to the right...
 			if (quantizedLater != reversed) {
@@ -4548,7 +4582,13 @@ doNormal: // Wrap it back to the start.
 
 		// If we quantized later, make sure that that note doesn't get played really soon when the play-pos reaches it
 		if (quantizedLater || playbackHandler.ticksLeftInCountIn) {
-			noteRow->ignoreNoteOnsBefore_ = quantizedPos + 1;
+			// Counted in the direction the row plays, as its playback counts it (NoteRow::processCurrentPos()):
+			// reversed, the note is reached at quantizedPos, length - quantizedPos - 1 into the loop, and note ons are
+			// ignored up to there. At 0 it's reached as the next loop starts, as it is playing forward, and past the
+			// end, as linear recording can place it, it's as it is playing forward too.
+			noteRow->ignoreNoteOnsBefore_ = (reversed && quantizedPos > 0 && quantizedPos < effectiveLength)
+			                                    ? effectiveLength - quantizedPos
+			                                    : quantizedPos + 1;
 			expectEvent();
 		}
 	}
@@ -4563,10 +4603,29 @@ doNormal: // Wrap it back to the start.
 
 	int32_t distanceToNextNote;
 
-	// Add the actual note
+	// Make room for it, unless linear recording placed it past the end
+	if (quantizedPos < effectiveLength) {
+		const bool startsAtItsEnd = reversed && allowNoteTails(modelStack);
+		int32_t insertionPos = quantizedPos - static_cast<int32_t>(startsAtItsEnd);
+		if (insertionPos < 0) {
+			insertionPos += effectiveLength;
+		}
+		noteRow->makeRoomToRecordAt(insertionPos, effectiveLength, startsAtItsEnd);
+	}
+
+	// Add the actual note, and remember where, for its note off (NoteRow::endRecordingNote()), with how many ticks
+	// after the press the row reaches its note on
+	int32_t addedAt = quantizedPos;
+	int32_t noteOnDelay = noteOnAt - pressedAt;
 	if (reversed) {
 		bool allowingNoteTails = allowNoteTails(modelStack);
 		distanceToNextNote = noteRow->attemptNoteAddReversed(modelStack, quantizedPos, velocity, allowingNoteTails);
+		// The reversed note goes just before its position with a tail, and the row reaches it at its end
+		addedAt -= static_cast<int32_t>(allowingNoteTails);
+		noteOnDelay = pressedAt - (noteOnAt - static_cast<int32_t>(allowingNoteTails) + 1);
+		if (addedAt < 0) {
+			addedAt += effectiveLength;
+		}
 	}
 
 	else {
@@ -4577,6 +4636,10 @@ doNormal: // Wrap it back to the start.
 		distanceToNextNote =
 		    noteRow->attemptNoteAdd(quantizedPos, 1, velocity, probability, iterance, fill, modelStack, nullptr);
 	}
+	noteRow->recordingNotePos_ = distanceToNextNote ? addedAt : -1;
+	noteRow->recordingNoteDelay_ = noteOnDelay;
+	noteRow->recordingNoteReversed_ = reversed;
+	noteRow->recordingNotePressedTick_ = playbackHandler.getActualSwungTickCount();
 
 	// If that didn't work, get out - but not in the special case for linear recording, discussed below.
 	if (!distanceToNextNote && quantizedPos < effectiveLength) {
@@ -4624,20 +4687,14 @@ doNormal: // Wrap it back to the start.
 		if (effectiveLength == distanceToNextNote) {
 			param->deleteAutomation(nullptr, modelStackWithAutoParam, false);
 
-			Error error = param->nodes.insertAtIndex(0);
-			if (error == Error::NONE) {
-				ParamNode* firstNode = param->nodes.getElement(0);
-				firstNode->pos = quantizedPos;
-				firstNode->value = value;
-				firstNode->interpolated = reversed;
-			}
+			param->setNodeAtPos(quantizedPos, value, reversed);
 		}
 
 		else if (reversed) {
 doHomogenize:
 #if ENABLE_SEQUENTIALITY_TESTS
-			param->nodes.testSequentiality("E442"); // drbourbon got, when check was inside homogenizeRegion(). Now
-			                                        // trying to work out where that came from. March 2022.
+			param->testSequentiality("E442"); // drbourbon got, when check was inside homogenizeRegion().
+			                                  // Now trying to work out where that came from. March 2022.
 #endif
 
 			param->homogenizeRegion(modelStackWithAutoParam, quantizedPos, distanceToNextNote, value, reversed,
@@ -4661,7 +4718,7 @@ doHomogenize:
 
 		// These manual sets are in case we quantized forwards and the region we just created actually begins after
 		// "now"-time.
-		param->currentValue = value;
+		param->setCurrentValueBasicForSetup(value);
 		param->resetInterpolationIncrement();
 		// TODO: and to make it perfect, we'd also want to ignore any further nodes between now and the start of the
 		// region. Or, could probably get away with just deleting them.
@@ -4676,7 +4733,9 @@ void InstrumentClip::recordNoteOff(ModelStackWithNoteRow* modelStack, int32_t ve
 
 	Action* action = actionLogger.getNewAction(ActionType::RECORD, ActionAddition::ALLOWED);
 
-	modelStack->getNoteRow()->recordNoteOff(getLivePos(), modelStack, action, velocity);
+	// Where the row is playing, in its own length and direction, as its note on is placed (recordNoteOn()): a row
+	// with its own length loops apart from the clip, and the clip's position can be past the row's end
+	modelStack->getNoteRow()->recordNoteOff(modelStack->getLivePos(), modelStack, action, velocity);
 }
 
 // This function looks a bit weird... probably old... should it maybe instead call a function on the MelodicInstrument /
@@ -4684,7 +4743,7 @@ void InstrumentClip::recordNoteOff(ModelStackWithNoteRow* modelStack, int32_t ve
 void InstrumentClip::yDisplayNoLongerAuditioning(int32_t yDisplay, Song* song) {
 	if (output->type == OutputType::KIT) {
 		int32_t noteRowIndex = yDisplay + yScroll;
-		if (noteRowIndex >= 0 && noteRowIndex <= noteRows.getNumElements()) {
+		if (noteRowIndex >= 0 && noteRowIndex < noteRows.getNumElements()) {
 			NoteRow* noteRow = noteRows.getElement(noteRowIndex);
 			if (noteRow->drum) {
 				noteRow->drum->auditioned = false;

@@ -65,12 +65,14 @@ enum RuntimeFeatureSettingType : uint32_t {
 	DisplayChordKeyboard,
 	AlternativePlaybackStartBehaviour,
 	EnableGridViewLoopPads,
+	EnableLoopSong,
 	AlternativeTapTempoBehaviour,
 	HorizontalMenus,
 	TrimFromStartOfAudioClip,
 	ShowBatteryLevel,
 	RoundedCorners,
 	ShortcutOverlay,
+	ArpFreeze, // NOLINT(readability-identifier-naming): named like the other settings
 	MaxElement // Keep as boundary
 };
 
